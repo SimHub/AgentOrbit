@@ -13,7 +13,7 @@
       {
         "label": "hud",
         "title": "AgentOrbit",
-        "width": 360,
+        "width": 400,
         "height": 420,
         "minWidth": 240,
         "minHeight": 90,

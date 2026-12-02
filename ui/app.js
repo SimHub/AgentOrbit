@@ -957,6 +957,9 @@ async function init() {
   }
   syncSettingsUI();
   await refreshNow();
+  if (!state.inSettings) {
+    applyAutoSize(state.config.density);
+  }
 }
 
 async function refreshNow() {
