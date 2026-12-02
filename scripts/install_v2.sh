@@ -18,6 +18,9 @@ echo "Building AgentOrbit v2 release binaries (agentorbit-app + agentorbit CLI).
 cargo build --release -p agentorbit-app -p agentorbit-cli
 
 mkdir -p "$INSTALL_DIR"
+# Remove existing binaries first so macOS Apple Silicon creates fresh inodes
+# (overwriting an executed Mach-O binary in-place triggers SIGKILL / exit 137).
+rm -f "$INSTALL_DIR/agentorbit-app" "$INSTALL_DIR/agentorbit"
 cp target/release/agentorbit-app "$INSTALL_DIR/agentorbit-app"
 cp target/release/agentorbit "$INSTALL_DIR/agentorbit"
 chmod +x "$INSTALL_DIR/agentorbit-app" "$INSTALL_DIR/agentorbit"
@@ -49,8 +52,8 @@ EOF
   <key>CFBundleName</key><string>AgentOrbit</string>
   <key>CFBundleDisplayName</key><string>AgentOrbit</string>
   <key>CFBundleIdentifier</key><string>dev.agentorbit.AgentOrbit</string>
-  <key>CFBundleVersion</key><string>2.0.1</string>
-  <key>CFBundleShortVersionString</key><string>2.0.1</string>
+  <key>CFBundleVersion</key><string>2.1.0</string>
+  <key>CFBundleShortVersionString</key><string>2.1.0</string>
   <key>CFBundleExecutable</key><string>AgentOrbit</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
