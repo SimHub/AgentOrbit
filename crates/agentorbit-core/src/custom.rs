@@ -74,6 +74,15 @@ pub fn read_custom_sessions(
         return bionic_sessions;
     }
 
+    // 2b. Claude Desktop (claude-code-sessions, local-agent-mode-sessions, Chat/MCP fallback)
+    if is_dir {
+        if let Some(desktop_sessions) =
+            read_claude_desktop_sessions(&resolved_root, &label, watched_folders, limit)
+        {
+            return desktop_sessions;
+        }
+    }
+
     // 3. Generic JSONL sessions (Claude Code, Pi, etc.)
     if is_dir {
         let jsonl_sessions =
@@ -769,6 +778,119 @@ fn resolve_bionic_state(
 }
 
 // ============================================================================
+// 2b. Claude Desktop (claude-code-sessions, local-agent-mode-sessions, Chat/MCP)
+// ============================================================================
+
+fn read_claude_desktop_sessions(
+    root: &Path,
+    label: &str,
+    watched_folders: &[WatchedFolderStatus],
+    limit: usize,
+) -> Option<Vec<AgentSnapshot>> {
+    let code_dir = root.join("claude-code-sessions");
+    let local_agent_dir = root.join("local-agent-mode-sessions");
+    let desktop_cfg_path = root.join("claude_desktop_config.json");
+    let app_cfg_path = root.join("config.json");
+
+    let is_claude_desktop = code_dir.is_dir()
+        || local_agent_dir.is_dir()
+        || desktop_cfg_path.is_file();
+    if !is_claude_desktop {
+        return None;
+    }
+
+    let mut sessions = Vec::new();
+    for dir in [&code_dir, &local_agent_dir] {
+        if dir.is_dir() {
+            sessions.extend(read_recent_jsonl_sessions(dir, label, watched_folders, limit));
+        }
+    }
+
+    if !sessions.is_empty() {
+        sessions.sort_by(|a, b| {
+            a.state
+                .cmp(&b.state)
+                .then_with(|| b.last_updated_epoch.cmp(&a.last_updated_epoch))
+        });
+        sessions.truncate(limit);
+        return Some(sessions);
+    }
+
+    // Fallback when Claude Desktop is used in Chat / MCP mode without Code/Cowork JSONL files yet.
+    let mut newest_epoch: Option<i64> = None;
+    for probe in [
+        app_cfg_path.as_path(),
+        desktop_cfg_path.as_path(),
+        &root.join("Preferences"),
+        &root.join("Session Storage"),
+        root,
+    ] {
+        if let Ok(meta) = fs::metadata(probe) {
+            if let Ok(modified) = meta.modified() {
+                if let Some(ts) = system_time_to_epoch(modified) {
+                    newest_epoch = Some(newest_epoch.map_or(ts, |prev| prev.max(ts)));
+                }
+            }
+        }
+    }
+
+    let mut version: Option<String> = None;
+    if let Ok(raw) = fs::read_to_string(&app_cfg_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            version = val
+                .pointer("/updaterRunningInstance/appVersion")
+                .and_then(Value::as_str)
+                .or_else(|| val.get("updaterLastSeenVersion").and_then(Value::as_str))
+                .map(ToString::to_string);
+        }
+    }
+
+    let mut mcp_count: usize = 0;
+    if let Ok(raw) = fs::read_to_string(&desktop_cfg_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(servers) = val.get("mcpServers").and_then(Value::as_object) {
+                mcp_count = servers.len();
+            }
+        }
+    }
+
+    let mut status_parts = Vec::new();
+    if let Some(v) = version {
+        status_parts.push(format!("v{v}"));
+    }
+    if mcp_count > 0 {
+        status_parts.push(format!("{mcp_count} MCP"));
+    }
+    let status_message = if status_parts.is_empty() {
+        Some("Chat & MCP".to_string())
+    } else {
+        Some(status_parts.join(" · "))
+    };
+
+    let root_str = root.to_string_lossy().into_owned();
+    Some(vec![AgentSnapshot {
+        kind: AgentKind::Custom,
+        session_id: "claude-desktop".to_string(),
+        agent_label: label.to_string(),
+        state: AgentRunState::Idle,
+        project_name: "Claude Desktop".to_string(),
+        project_path: Some(root_str.clone()),
+        git_branch: None,
+        model_name: "Claude".to_string(),
+        reasoning_effort: None,
+        session_title: Some("Chat & MCP".to_string()),
+        usage: UsageMetrics::default(),
+        last_updated_epoch: newest_epoch,
+        active_since_epoch: None,
+        resolved_source_path: Some(root_str),
+        status_message,
+        interaction_reason: None,
+        task_steps: Vec::new(),
+        recent_activity: Vec::new(),
+    }])
+}
+
+// ============================================================================
 // 3. Claude Code & Generic JSONL Sessions
 // ============================================================================
 
@@ -1374,5 +1496,55 @@ mod tests {
         assert_eq!(info.model.as_deref(), Some("claude-sonnet-4-6"));
         assert_eq!(info.context_window, Some(200_000));
         assert_eq!(info.total_tokens, Some(5800));
+    }
+
+    #[test]
+    fn reads_claude_desktop_chat_mcp_fallback_and_code_sessions() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("agentorbit_claude_desktop_{nanos}"));
+        fs::create_dir_all(dir.join("claude-code-sessions/acc/org")).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            r#"{"updaterRunningInstance":{"appVersion":"7.37095.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("claude_desktop_config.json"),
+            r#"{"mcpServers":{"agentorbit":{},"voiceforge_pulse":{}}}"#,
+        )
+        .unwrap();
+
+        let cfg = CustomAgentConfig {
+            name: "Claude Desktop".to_string(),
+            path: dir.to_string_lossy().into_owned(),
+            is_enabled: true,
+        };
+
+        // 1. Chat/MCP fallback when no Code/Cowork JSONL files exist yet
+        let fallback = read_custom_sessions(&cfg, &[], 4);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].agent_label, "Claude Desktop");
+        assert_eq!(fallback[0].model_name, "Claude");
+        assert_eq!(
+            fallback[0].status_message.as_deref(),
+            Some("v7.37095.0 · 2 MCP")
+        );
+
+        // 2. Real Code-tab JSONL session takes priority once present
+        fs::write(
+            dir.join("claude-code-sessions/acc/org/session1.jsonl"),
+            r#"{"type":"assistant","cwd":"/tmp/demo-proj","gitBranch":"main","message":{"model":"claude-sonnet-4-6","stop_reason":"end_turn","usage":{"input_tokens":500,"output_tokens":120}}}"#,
+        )
+        .unwrap();
+        let sessions = read_custom_sessions(&cfg, &[], 4);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].project_name, "demo-proj");
+        assert_eq!(sessions[0].model_name, "claude-sonnet-4-6");
+        assert_eq!(sessions[0].git_branch.as_deref(), Some("main"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

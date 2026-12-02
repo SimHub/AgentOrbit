@@ -1,3 +1,4 @@
+mod mcp;
 mod tui;
 
 use agentorbit_core::{
@@ -18,7 +19,12 @@ fn main() {
         }
         "--help" | "-h" | "help" => {
             println!("AgentOrbit v{}", env!("CARGO_PKG_VERSION"));
-            println!("Usage: agentorbit <tui|scan|watch|branch|--version> [--json]");
+            println!("Usage: agentorbit <tui|scan|watch|branch|mcp|--version> [--json]");
+        }
+        "mcp" => {
+            if let Err(err) = mcp::run_mcp_server() {
+                eprintln!("AgentOrbit MCP server error: {err}");
+            }
         }
         "tui" => {
             if let Err(err) = tui::run_tui() {

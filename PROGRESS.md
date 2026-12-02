@@ -113,3 +113,16 @@ Warum diese Kombination „klein, schnell und besser als der Vorgänger“ ist:
 - [x] Lokaler Source-Installer (`scripts/install_v2.sh` nach `~/.local/bin`, macOS & Linux, ohne Signatur/App Store).
 - [x] GitHub Actions Cross-Platform Matrix-Workflows (`.github/workflows/v2-ci.yml`, `.github/workflows/v2-release.yml` für `macos-latest`, `ubuntu-latest`, `windows-latest` – kostenlose Standard-Runner, signaturfreie Portable-Archive + SHA256).
 - [x] Signaturfreie Homebrew Formula (`packaging/homebrew/Formula/agentorbit.rb` für macOS & Linux, `--HEAD` / Source-Build ohne Quarantäne).
+
+### Phase 5 (Zukunftsplan): Externes Display & Remote-Hardware (Linux / Raspberry Pi / ESP32)
+- **Architektur-Leitlinie:** Keine zweite Haupt-App bauen — **1 Core (`agentorbit-core`), mehrere Clients**. Host-Rechner sammelt weiterhin lokal read-only alle Agent-Daten; externe Displays docken über ein dünnes, opt-in Transport-Protokoll an (standardmäßig aus, 0 Overhead im lokalen Betrieb).
+- **Stufe 0 – Vorbereitung (nebenbei):**
+  - [ ] Versioniertes JSON-Schema (`schema_version`) für `Snapshot` & `RemoteAction` in `agentorbit-core` stabil halten.
+  - [ ] Transport-Adapter in `ui/app.js` kapseln (automatische Erkennung: Tauri-IPC lokal vs. HTTP/WebSocket im Browser/Kiosk).
+- **Stufe 1 – Opt-in Remote-Server (`agentorbit serve` / Settings-Toggle):**
+  - [ ] Kleines Remote-Modul (`GET /api/snapshot`, `WS /ws`, `POST /api/action` mit lokalem Pairing-Token/PIN) inkl. Auslieferung der bestehenden Vanilla-`ui/` als Web-App (sofort ohne Hardware-Kauf per Smartphone/Tablet im WLAN testbar).
+- **Stufe 2 – Linux- / Raspberry-Pi-Display (WLAN oder 1-Kabel-USB):**
+  - [ ] `agentorbit tui --connect <url>` für extrem ressourcenschonende Anzeige (z. B. Raspberry Pi Zero 2 W) oder Kiosk-Browser für 1:1 Desktop-HUD-Optik (Pi Zero 2 W mit WebKit/Cog oder Pi 4/5).
+  - [ ] Optionales Setup-Rezept für 1-Kabel-Betrieb am Pi Zero 2 W via USB-Ethernet-Gadget (`g_ether`: Strom + Netzwerk über ein USB-Kabel).
+- **Stufe 3 – Optionales Mikrocontroller-Gadget (ESP32-S3):**
+  - [ ] Nur bei Bedarf als separates, kleines Firmware-Companion-Repo (ESP32-S3 + Touch-Display / LVGL) gegen dieselbe JSON-API (WLAN) oder optionales `agentorbit bridge --serial` (USB-C).

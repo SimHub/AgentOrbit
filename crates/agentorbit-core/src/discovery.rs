@@ -80,6 +80,30 @@ pub fn discover_agents_in(home_dir: &Path) -> DiscoveredAgents {
         });
     }
 
+    // Claude Desktop (macOS / Linux / Windows)
+    let claude_desktop_candidates = [
+        home_dir
+            .join("Library")
+            .join("Application Support")
+            .join("Claude"),
+        home_dir.join(".config").join("Claude"),
+        home_dir.join("AppData").join("Roaming").join("Claude"),
+    ];
+    for desktop_dir in claude_desktop_candidates {
+        let resolved = resolve_path(&desktop_dir);
+        if resolved.join("claude-code-sessions").is_dir()
+            || resolved.join("local-agent-mode-sessions").is_dir()
+            || resolved.join("claude_desktop_config.json").is_file()
+        {
+            custom_agents.push(CustomAgentConfig {
+                name: "Claude Desktop".to_string(),
+                path: desktop_dir.to_string_lossy().into_owned(),
+                is_enabled: true,
+            });
+            break;
+        }
+    }
+
     DiscoveredAgents {
         has_codex,
         codex_path: codex_dir.to_string_lossy().into_owned(),
@@ -105,6 +129,8 @@ mod tests {
         fs::create_dir_all(home.join(".codex")).unwrap();
         fs::create_dir_all(home.join(".gemini/antigravity")).unwrap();
         fs::create_dir_all(home.join(".claude/projects")).unwrap();
+        fs::create_dir_all(home.join("Library/Application Support/Claude/claude-code-sessions"))
+            .unwrap();
         fs::create_dir_all(home.join(".local/share/opencode")).unwrap();
         fs::write(home.join(".local/share/opencode/opencode.db"), b"").unwrap();
 
@@ -114,6 +140,7 @@ mod tests {
         let names: Vec<&str> = found.custom_agents.iter().map(|c| c.name.as_str()).collect();
         assert!(names.contains(&"OpenCode"));
         assert!(names.contains(&"Claude"));
+        assert!(names.contains(&"Claude Desktop"));
 
         let _ = fs::remove_dir_all(&home);
     }

@@ -1699,7 +1699,7 @@ fn agent_badge_palette(label: &str) -> (&'static str, Color, Color) {
     match label {
         "Antigravity" => ("AG", ACCENT_CYAN, Color::Rgb(12, 46, 64)),
         "Codex" => ("CX", ACCENT_EMERALD, Color::Rgb(12, 48, 30)),
-        "Claude" => ("CL", ACCENT_CORAL, Color::Rgb(58, 28, 24)),
+        "Claude" | "Claude Desktop" => ("CL", ACCENT_CORAL, Color::Rgb(58, 28, 24)),
         "OpenCode" => ("OC", ACCENT_PURPLE, Color::Rgb(44, 22, 62)),
         "Bionic" => ("LM", Color::Rgb(129, 140, 248), Color::Rgb(24, 32, 68)),
         "Pi" => ("PI", ACCENT_AMBER, Color::Rgb(56, 38, 12)),
@@ -1727,6 +1727,7 @@ fn agent_ide_name(label: &str) -> &str {
         "Antigravity" => "Antigravity IDE",
         "Codex" => "Codex CLI / ChatGPT",
         "Claude" => "Claude Code CLI",
+        "Claude Desktop" => "Claude Desktop",
         "OpenCode" => "OpenCode Desktop",
         "Bionic" => "LM Studio Bionic",
         "Pi" => "Pi Coding Agent",
