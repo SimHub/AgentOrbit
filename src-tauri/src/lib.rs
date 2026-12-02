@@ -7,9 +7,10 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition};
@@ -17,11 +18,33 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 use tauri_plugin_notification::NotificationExt;
 
 const TRAY_ID: &str = "agentorbit-tray";
+const WATCHER_DEBOUNCE: Duration = Duration::from_millis(1000);
+const ACTIVE_FALLBACK_POLL: Duration = Duration::from_secs(4);
+const IDLE_FALLBACK_POLL: Duration = Duration::from_secs(15);
 
 static ACTIVE_SINCE: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+static SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LAST_TRAY_TITLE: OnceLock<Mutex<String>> = OnceLock::new();
 
 fn active_since_map() -> &'static Mutex<HashMap<String, i64>> {
     ACTIVE_SINCE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct InFlightGuard;
+
+impl InFlightGuard {
+    fn try_acquire() -> Option<Self> {
+        SCAN_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        SCAN_IN_FLIGHT.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -401,6 +424,17 @@ fn sync_autostart(enabled: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+fn set_tray_title_if_changed(tray: &tauri::tray::TrayIcon, title: String) {
+    let last = LAST_TRAY_TITLE.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut prev) = last.lock() {
+        if *prev == title {
+            return;
+        }
+        *prev = title.clone();
+    }
+    let _ = tray.set_title(Some(title));
+}
+
 fn update_tray_badge(app: &AppHandle, config: &OrbitConfig, items: &[EnrichedSnapshot]) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
@@ -422,7 +456,7 @@ fn update_tray_badge(app: &AppHandle, config: &OrbitConfig, items: &[EnrichedSna
         } else {
             String::new()
         };
-        let _ = tray.set_title(Some(title));
+        set_tray_title_if_changed(&tray, title);
         return;
     }
 
@@ -451,7 +485,7 @@ fn update_tray_badge(app: &AppHandle, config: &OrbitConfig, items: &[EnrichedSna
         }
         None => String::new(),
     };
-    let _ = tray.set_title(Some(title));
+    set_tray_title_if_changed(&tray, title);
 }
 
 fn spawn_background_watcher(app: AppHandle) {
@@ -461,22 +495,50 @@ fn spawn_background_watcher(app: AppHandle) {
             .iter()
             .map(|i| (i.snapshot.id(), (i.snapshot.state, i.snapshot.active_since_epoch)))
             .collect();
+        let mut has_active = initial
+            .iter()
+            .any(|i| i.snapshot.state.is_active_or_waiting());
+        let mut last_payload_json = serde_json::to_string(&initial).unwrap_or_default();
+        let mut last_scan_at = Instant::now();
+
         update_tray_badge(&app, &init_cfg, &initial);
         let _ = app.emit("agentorbit://snapshots", &initial);
 
-        let mut watcher = OrbitWatcher::start(&watch_paths, Duration::from_millis(300)).ok();
+        let mut watcher = OrbitWatcher::start(&watch_paths, WATCHER_DEBOUNCE).ok();
 
         loop {
-            let _ = match watcher.as_mut() {
-                Some(w) => w.wait_for_change(Duration::from_secs(2)),
+            let poll_interval = if has_active {
+                ACTIVE_FALLBACK_POLL
+            } else {
+                IDLE_FALLBACK_POLL
+            };
+
+            let fs_changed = match watcher.as_mut() {
+                Some(w) => w.wait_for_change(poll_interval),
                 None => {
-                    thread::sleep(Duration::from_secs(2));
+                    thread::sleep(poll_interval);
                     true
                 }
             };
 
+            // When completely idle and no filesystem change occurred, only run a
+            // lightweight stat-cached rescan at the idle fallback cadence.
+            if !fs_changed && !has_active && last_scan_at.elapsed() < IDLE_FALLBACK_POLL {
+                continue;
+            }
+
+            // In-flight guard: never stack concurrent scans.
+            let Some(_guard) = InFlightGuard::try_acquire() else {
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            };
+
             let (config, _, current) = collect_enriched();
+            last_scan_at = Instant::now();
             let now = now_epoch_secs();
+            has_active = current
+                .iter()
+                .any(|i| i.snapshot.state.is_active_or_waiting());
 
             for item in &current {
                 let s = &item.snapshot;
@@ -522,7 +584,11 @@ fn spawn_background_watcher(app: AppHandle) {
             }
 
             update_tray_badge(&app, &config, &current);
-            let _ = app.emit("agentorbit://snapshots", &current);
+            let payload_json = serde_json::to_string(&current).unwrap_or_default();
+            if payload_json != last_payload_json {
+                last_payload_json = payload_json;
+                let _ = app.emit("agentorbit://snapshots", &current);
+            }
         }
     });
 }

@@ -3,13 +3,24 @@ use crate::models::{
     TaskStep, TaskStepStatus, UsageMetrics, WatchedFolderStatus,
 };
 use crate::paths::{detect_git_branch, expand_tilde, project_display_name, resolve_path};
-use crate::sqlite::open_readonly;
+use crate::sqlite::{db_file_stamp, file_stamp, open_readonly, DbFileStamp, FileStamp};
 use chrono::DateTime;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+const MAX_CACHE_ENTRIES: usize = 256;
+
+static CONFIG_TOML_CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, CodexConfigDefaults)>>> =
+    OnceLock::new();
+static THREADS_DB_CACHE: OnceLock<Mutex<HashMap<PathBuf, (DbFileStamp, i64, Vec<ThreadRow>)>>> =
+    OnceLock::new();
+static SESSION_TAIL_CACHE: OnceLock<
+    Mutex<HashMap<(PathBuf, u64), (FileStamp, SessionTailMetrics)>>,
+> = OnceLock::new();
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CodexConfigDefaults {
@@ -64,41 +75,9 @@ pub fn read_codex_sessions(
 
     let config_defaults = parse_config_toml(&resolved_root.join("config.toml"));
     let db_path = resolved_root.join("state_5.sqlite");
-    let Some(conn) = open_readonly(&db_path) else {
-        return vec![idle_placeholder(&resolved_root, &config_defaults)];
-    };
-
-    let has_approval_mode = table_has_column(&conn, "threads", "approval_mode");
     let fetch_count = (limit * 2).max(12) as i64;
-    let sql = if has_approval_mode {
-        "SELECT id, cwd, model, reasoning_effort, tokens_used, git_branch, updated_at, title, rollout_path, approval_mode \
-         FROM threads WHERE archived = 0 ORDER BY updated_at DESC LIMIT ?1"
-    } else {
-        "SELECT id, cwd, model, reasoning_effort, tokens_used, git_branch, updated_at, title, rollout_path, NULL as approval_mode \
-         FROM threads WHERE archived = 0 ORDER BY updated_at DESC LIMIT ?1"
-    };
-
-    let mut stmt = match conn.prepare(sql) {
-        Ok(s) => s,
-        Err(_) => return vec![idle_placeholder(&resolved_root, &config_defaults)],
-    };
-
-    let rows: Vec<ThreadRow> = match stmt.query_map([fetch_count], |row| {
-        Ok(ThreadRow {
-            id: row.get::<_, Option<String>>(0)?,
-            cwd: row.get::<_, Option<String>>(1)?,
-            model: row.get::<_, Option<String>>(2)?,
-            reasoning_effort: row.get::<_, Option<String>>(3)?,
-            tokens_used: row.get::<_, Option<i64>>(4)?,
-            git_branch: row.get::<_, Option<String>>(5)?,
-            updated_at: row.get::<_, Option<f64>>(6)?,
-            title: row.get::<_, Option<String>>(7)?,
-            rollout_path: row.get::<_, Option<String>>(8)?,
-            approval_mode: row.get::<_, Option<String>>(9)?,
-        })
-    }) {
-        Ok(iter) => iter.filter_map(Result::ok).collect(),
-        Err(_) => Vec::new(),
+    let Some(rows) = read_codex_threads_cached(&db_path, fetch_count) else {
+        return vec![idle_placeholder(&resolved_root, &config_defaults)];
     };
 
     if rows.is_empty() {
@@ -220,6 +199,18 @@ pub fn read_codex_sessions(
 }
 
 pub fn parse_config_toml(path: &Path) -> CodexConfigDefaults {
+    let Some(stamp) = file_stamp(path) else {
+        return CodexConfigDefaults::default();
+    };
+    let cache = CONFIG_TOML_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some((cached_stamp, cached_defaults)) = map.get(path) {
+            if *cached_stamp == stamp {
+                return cached_defaults.clone();
+            }
+        }
+    }
+
     let Ok(text) = fs::read_to_string(path) else {
         return CodexConfigDefaults::default();
     };
@@ -242,10 +233,30 @@ pub fn parse_config_toml(path: &Path) -> CodexConfigDefaults {
             }
         }
     }
+
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= MAX_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(path.to_path_buf(), (stamp, defaults.clone()));
+    }
     defaults
 }
 
 pub fn parse_session_tail(path: &Path, tail_bytes: u64) -> SessionTailMetrics {
+    let Some(stamp) = file_stamp(path) else {
+        return SessionTailMetrics::default();
+    };
+    let key = (path.to_path_buf(), tail_bytes);
+    let cache = SESSION_TAIL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some((cached_stamp, cached_metrics)) = map.get(&key) {
+            if *cached_stamp == stamp {
+                return cached_metrics.clone();
+            }
+        }
+    }
+
     let Ok(mut file) = File::open(path) else {
         return SessionTailMetrics::default();
     };
@@ -261,7 +272,15 @@ pub fn parse_session_tail(path: &Path, tail_bytes: u64) -> SessionTailMetrics {
         return SessionTailMetrics::default();
     }
     let text = String::from_utf8_lossy(&buf);
-    parse_session_jsonl(&text, offset > 0)
+    let metrics = parse_session_jsonl(&text, offset > 0);
+
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= MAX_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, (stamp, metrics.clone()));
+    }
+    metrics
 }
 
 pub fn parse_session_jsonl(text: &str, dropped_leading_partial_line: bool) -> SessionTailMetrics {
@@ -457,6 +476,7 @@ fn parse_codex_plan(args: Option<&Value>) -> Option<Vec<TaskStep>> {
     Some(steps)
 }
 
+#[derive(Clone)]
 struct ThreadRow {
     id: Option<String>,
     cwd: Option<String>,
@@ -468,6 +488,55 @@ struct ThreadRow {
     title: Option<String>,
     rollout_path: Option<String>,
     approval_mode: Option<String>,
+}
+
+fn read_codex_threads_cached(db_path: &Path, limit: i64) -> Option<Vec<ThreadRow>> {
+    let stamp = db_file_stamp(db_path)?;
+    let cache = THREADS_DB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some((cached_stamp, cached_limit, cached_rows)) = map.get(db_path) {
+            if *cached_stamp == stamp && *cached_limit >= limit {
+                return Some(cached_rows.iter().take(limit as usize).cloned().collect());
+            }
+        }
+    }
+
+    let conn = open_readonly(db_path)?;
+    let has_approval_mode = table_has_column(&conn, "threads", "approval_mode");
+    let sql = if has_approval_mode {
+        "SELECT id, cwd, model, reasoning_effort, tokens_used, git_branch, updated_at, title, rollout_path, approval_mode \
+         FROM threads WHERE archived = 0 ORDER BY updated_at DESC LIMIT ?1"
+    } else {
+        "SELECT id, cwd, model, reasoning_effort, tokens_used, git_branch, updated_at, title, rollout_path, NULL as approval_mode \
+         FROM threads WHERE archived = 0 ORDER BY updated_at DESC LIMIT ?1"
+    };
+
+    let mut stmt = conn.prepare(sql).ok()?;
+    let rows: Vec<ThreadRow> = match stmt.query_map([limit], |row| {
+        Ok(ThreadRow {
+            id: row.get::<_, Option<String>>(0)?,
+            cwd: row.get::<_, Option<String>>(1)?,
+            model: row.get::<_, Option<String>>(2)?,
+            reasoning_effort: row.get::<_, Option<String>>(3)?,
+            tokens_used: row.get::<_, Option<i64>>(4)?,
+            git_branch: row.get::<_, Option<String>>(5)?,
+            updated_at: row.get::<_, Option<f64>>(6)?,
+            title: row.get::<_, Option<String>>(7)?,
+            rollout_path: row.get::<_, Option<String>>(8)?,
+            approval_mode: row.get::<_, Option<String>>(9)?,
+        })
+    }) {
+        Ok(iter) => iter.filter_map(Result::ok).collect(),
+        Err(_) => Vec::new(),
+    };
+
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= MAX_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(db_path.to_path_buf(), (stamp, limit, rows.clone()));
+    }
+    Some(rows)
 }
 
 fn idle_placeholder(resolved_root: &Path, defaults: &CodexConfigDefaults) -> AgentSnapshot {

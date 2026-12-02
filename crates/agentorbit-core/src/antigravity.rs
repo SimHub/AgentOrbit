@@ -3,12 +3,28 @@ use crate::models::{
     TaskStepStatus, UsageMetrics, WatchedFolderStatus,
 };
 use crate::paths::{detect_git_branch, expand_tilde, project_display_name, resolve_path};
-use crate::sqlite::open_readonly;
+use crate::sqlite::{db_file_stamp, file_stamp, open_readonly, wal_path_for, DbFileStamp, FileStamp};
 use chrono::{DateTime, NaiveDateTime};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+const MAX_CACHE_ENTRIES: usize = 256;
+
+static STATE_MODEL_CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, Option<String>)>>> =
+    OnceLock::new();
+static SUMMARY_ROWS_CACHE: OnceLock<Mutex<HashMap<PathBuf, (DbFileStamp, i64, Vec<SummaryRow>)>>> =
+    OnceLock::new();
+static CONV_DIR_CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, Vec<PathBuf>)>>> =
+    OnceLock::new();
+static MODEL_LABELS_DB_CACHE: OnceLock<Mutex<HashMap<PathBuf, (DbFileStamp, Vec<(String, String)>)>>> =
+    OnceLock::new();
+static CONV_DETAILS_CACHE: OnceLock<Mutex<HashMap<PathBuf, (DbFileStamp, Option<ActiveConvDetails>)>>> =
+    OnceLock::new();
+static TRANSCRIPT_CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, TranscriptUsage)>>> =
+    OnceLock::new();
 
 pub fn read_antigravity_sessions(
     raw_path: &str,
@@ -167,25 +183,22 @@ pub fn read_antigravity_sessions(
                 .join(".system_generated")
                 .join("logs")
                 .join("transcript.jsonl");
-            if transcript_path.is_file() {
-                if let Ok(text) = fs::read_to_string(&transcript_path) {
-                    let tm = parse_transcript_jsonl(&text);
-                    usage.input_tokens = tm.input_tokens;
-                    usage.cache_read_tokens = tm.cache_read_tokens;
-                    usage.output_tokens = tm.output_tokens;
-                    usage.session_total_tokens = tm.total_tokens;
-                    usage.context_tokens = tm.latest_context_tokens;
-                    task_steps = tm.task_steps;
-                    recent_activity = tm.recent_activity;
-                    is_background_tool = tm.is_background_subagent_or_media;
-                    turn_started_epoch = tm.turn_started_epoch;
-                    if tm.latest_context_tokens.is_some() {
-                        if let Some(window) =
-                            estimated_context_window(&model_name, context_window_override)
-                        {
-                            usage.context_window = Some(window);
-                            usage.is_context_window_estimated = true;
-                        }
+            if let Some(tm) = read_transcript_cached(&transcript_path) {
+                usage.input_tokens = tm.input_tokens;
+                usage.cache_read_tokens = tm.cache_read_tokens;
+                usage.output_tokens = tm.output_tokens;
+                usage.session_total_tokens = tm.total_tokens;
+                usage.context_tokens = tm.latest_context_tokens;
+                task_steps = tm.task_steps;
+                recent_activity = tm.recent_activity;
+                is_background_tool = tm.is_background_subagent_or_media;
+                turn_started_epoch = tm.turn_started_epoch;
+                if tm.latest_context_tokens.is_some() {
+                    if let Some(window) =
+                        estimated_context_window(&model_name, context_window_override)
+                    {
+                        usage.context_window = Some(window);
+                        usage.is_context_window_estimated = true;
                     }
                 }
                 transcript_mtime = file_mtime_epoch(&transcript_path);
@@ -242,17 +255,36 @@ pub fn read_antigravity_sessions(
 }
 
 pub fn parse_selected_model(pbtxt_path: &Path) -> Option<String> {
+    let stamp = file_stamp(pbtxt_path)?;
+    let cache = STATE_MODEL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some((cached_stamp, cached_val)) = map.get(pbtxt_path) {
+            if *cached_stamp == stamp {
+                return cached_val.clone();
+            }
+        }
+    }
+
     let text = fs::read_to_string(pbtxt_path).ok()?;
+    let mut found = None;
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("last_selected_agent_model:") {
             let val = rest.trim().trim_matches('"');
             if !val.is_empty() {
-                return Some(val.to_string());
+                found = Some(val.to_string());
+                break;
             }
         }
     }
-    None
+
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= MAX_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(pbtxt_path.to_path_buf(), (stamp, found.clone()));
+    }
+    found
 }
 
 pub fn resolve_model_display(
@@ -382,7 +414,7 @@ pub fn parse_workspace_path(raw_json: Option<&str>) -> Option<String> {
     Some(first.clone())
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TranscriptUsage {
     pub input_tokens: Option<u64>,
     pub cache_read_tokens: Option<u64>,
@@ -602,6 +634,7 @@ fn parse_steps_value(val: &Value) -> Option<Vec<TaskStep>> {
     (!parsed.is_empty()).then_some(parsed)
 }
 
+#[derive(Clone)]
 struct SummaryRow {
     conversation_id: Option<String>,
     title: Option<String>,
@@ -612,13 +645,48 @@ struct SummaryRow {
     last_modified_time: Option<String>,
 }
 
+#[derive(Clone)]
 struct ActiveConvDetails {
     enum_id: Option<String>,
     mtime_epoch: Option<i64>,
     latest_step_status: Option<i64>,
 }
 
+fn read_transcript_cached(path: &Path) -> Option<TranscriptUsage> {
+    let stamp = file_stamp(path)?;
+    let cache = TRANSCRIPT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some((cached_stamp, cached_usage)) = map.get(path) {
+            if *cached_stamp == stamp {
+                return Some(cached_usage.clone());
+            }
+        }
+    }
+
+    let text = fs::read_to_string(path).ok()?;
+    let parsed = parse_transcript_jsonl(&text);
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= MAX_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(path.to_path_buf(), (stamp, parsed.clone()));
+    }
+    Some(parsed)
+}
+
 fn read_summary_rows(db_path: &Path, limit: i64) -> Vec<SummaryRow> {
+    let Some(stamp) = db_file_stamp(db_path) else {
+        return Vec::new();
+    };
+    let cache = SUMMARY_ROWS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some((cached_stamp, cached_limit, cached_rows)) = map.get(db_path) {
+            if *cached_stamp == stamp && *cached_limit >= limit {
+                return cached_rows.iter().take(limit as usize).cloned().collect();
+            }
+        }
+    }
+
     let Some(conn) = open_readonly(db_path) else {
         return Vec::new();
     };
@@ -642,7 +710,85 @@ fn read_summary_rows(db_path: &Path, limit: i64) -> Vec<SummaryRow> {
     }) else {
         return Vec::new();
     };
-    iter.filter_map(Result::ok).collect()
+    let rows: Vec<SummaryRow> = iter.filter_map(Result::ok).collect();
+
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= MAX_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(db_path.to_path_buf(), (stamp, limit, rows.clone()));
+    }
+    rows
+}
+
+fn list_recent_conversation_dbs(conv_dir: &Path) -> Vec<PathBuf> {
+    let Some(dir_stamp) = file_stamp(conv_dir) else {
+        return Vec::new();
+    };
+    let cache = CONV_DIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some((cached_stamp, cached_paths)) = map.get(conv_dir) {
+            if *cached_stamp == dir_stamp {
+                return cached_paths.clone();
+            }
+        }
+    }
+
+    let mut top_paths = Vec::new();
+    if let Ok(entries) = fs::read_dir(conv_dir) {
+        let mut candidates: Vec<(i64, PathBuf)> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("db"))
+            .map(|p| (file_mtime_epoch(&p).unwrap_or(0), p))
+            .collect();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        top_paths = candidates.into_iter().take(30).map(|(_, p)| p).collect();
+    }
+
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= 32 {
+            map.clear();
+        }
+        map.insert(conv_dir.to_path_buf(), (dir_stamp, top_paths.clone()));
+    }
+    top_paths
+}
+
+fn read_db_model_labels_cached(db_path: &Path) -> Vec<(String, String)> {
+    let Some(stamp) = db_file_stamp(db_path) else {
+        return Vec::new();
+    };
+    let cache = MODEL_LABELS_DB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some((cached_stamp, cached_labels)) = map.get(db_path) {
+            if *cached_stamp == stamp {
+                return cached_labels.clone();
+            }
+        }
+    }
+
+    let mut pairs = Vec::new();
+    if let Some(conn) = open_readonly(db_path) {
+        if let Ok(mut stmt) = conn.prepare("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 3")
+        {
+            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0)) {
+                for blob in rows.filter_map(Result::ok) {
+                    if let Some((enum_id, display)) = extract_gen_metadata_model(&blob) {
+                        pairs.push((enum_id, display));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= MAX_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(db_path.to_path_buf(), (stamp, pairs.clone()));
+    }
+    pairs
 }
 
 fn discover_model_labels(
@@ -662,37 +808,16 @@ fn discover_model_labels(
         }
     }
 
-    if let Ok(entries) = fs::read_dir(&conv_dir) {
-        let mut candidates: Vec<(i64, PathBuf)> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("db"))
-            .map(|p| (file_mtime_epoch(&p).unwrap_or(0), p))
-            .collect();
-        candidates.sort_by(|a, b| b.0.cmp(&a.0));
-        for (_, p) in candidates.into_iter().take(30) {
-            if !db_paths.contains(&p) {
-                db_paths.push(p);
-            }
+    for p in list_recent_conversation_dbs(&conv_dir) {
+        if !db_paths.contains(&p) {
+            db_paths.push(p);
         }
     }
 
     let mut mapping = HashMap::new();
     for db_path in db_paths {
-        let Some(conn) = open_readonly(&db_path) else {
-            continue;
-        };
-        let Ok(mut stmt) = conn.prepare("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 3")
-        else {
-            continue;
-        };
-        let Ok(rows) = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0)) else {
-            continue;
-        };
-        for blob in rows.filter_map(Result::ok) {
-            if let Some((enum_id, display)) = extract_gen_metadata_model(&blob) {
-                mapping.entry(enum_id).or_insert(display);
-            }
+        for (enum_id, display) in read_db_model_labels_cached(&db_path) {
+            mapping.entry(enum_id).or_insert(display);
         }
     }
     mapping
@@ -705,11 +830,18 @@ fn active_conversation_details(
     let conv_db = resolved_root
         .join("conversations")
         .join(format!("{conv_id}.db"));
-    if !conv_db.is_file() {
-        return None;
+    let stamp = db_file_stamp(&conv_db)?;
+
+    let cache = CONV_DETAILS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some((cached_stamp, cached_details)) = map.get(&conv_db) {
+            if *cached_stamp == stamp {
+                return cached_details.clone();
+            }
+        }
     }
 
-    let wal_path = PathBuf::from(format!("{}-wal", conv_db.display()));
+    let wal_path = wal_path_for(&conv_db);
     let mtime_epoch = [file_mtime_epoch(&conv_db), file_mtime_epoch(&wal_path)]
         .into_iter()
         .flatten()
@@ -734,15 +866,23 @@ fn active_conversation_details(
         })
         .ok();
 
-    if found_enum.is_none() && latest_step_status.is_none() {
-        return None;
-    }
+    let details = if found_enum.is_none() && latest_step_status.is_none() {
+        None
+    } else {
+        Some(ActiveConvDetails {
+            enum_id: found_enum,
+            mtime_epoch,
+            latest_step_status,
+        })
+    };
 
-    Some(ActiveConvDetails {
-        enum_id: found_enum,
-        mtime_epoch,
-        latest_step_status,
-    })
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= MAX_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(conv_db, (stamp, details.clone()));
+    }
+    details
 }
 
 fn file_mtime_epoch(path: &Path) -> Option<i64> {
