@@ -1,6 +1,8 @@
 use agentorbit_core::{
-    default_config_path, estimate_cost, load_config_from, now_epoch_secs, scan_agents_with_config,
-    watch_paths_for, AgentRunState, AgentSnapshot, OrbitConfig, OrbitWatcher, TaskStepStatus,
+    budget_quip, default_config_path, estimate_cost, evaluate_daily_budget,
+    evaluate_session_budget, load_config_from, now_epoch_secs, save_config_to,
+    scan_agents_with_config, watch_paths_for, AgentRunState, AgentSnapshot, BudgetSeverity,
+    OrbitConfig, OrbitWatcher, TaskStepStatus,
 };
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
@@ -508,6 +510,27 @@ pub fn run_tui() -> io::Result<()> {
                         KeyCode::Char('m') => app.density = DensityMode::Minimal,
                         KeyCode::Char('c') => app.density = DensityMode::Compact,
                         KeyCode::Char('d') => app.density = DensityMode::Detail,
+                        KeyCode::Char('b') => {
+                            let now = now_epoch_secs();
+                            if app.config.budget_snooze_until_epoch > now {
+                                app.config.budget_snooze_until_epoch = 0;
+                                app.status_hint = if is_de {
+                                    "Budget-Alarm aktiv"
+                                } else {
+                                    "Budget alarm active"
+                                }
+                                .to_string();
+                            } else {
+                                app.config.budget_snooze_until_epoch = now + 7200;
+                                app.status_hint = if is_de {
+                                    "Budget-Alarm 2h pausiert"
+                                } else {
+                                    "Budget alarm snoozed 2h"
+                                }
+                                .to_string();
+                            }
+                            let _ = save_config_to(&default_config_path(), &app.config);
+                        }
                         KeyCode::Char('r') => {
                             app.config = load_config_from(&default_config_path());
                             let (_, updated) = scan_agents_with_config(&app.config, 12);
@@ -586,6 +609,10 @@ fn draw_ui(f: &mut Frame, app: &mut TuiState) {
     // Paint full obsidian canvas so the TUI feels like a cohesive macOS Glass HUD
     f.render_widget(Block::default().style(Style::default().bg(BG_CANVAS)), area);
 
+    let now = now_epoch_secs();
+    let daily_budget = evaluate_daily_budget(&app.snapshots, &app.config, now);
+    let budget_h: u16 = if daily_budget.severity.is_alert() { 1 } else { 0 };
+
     let inspector_h = match app.density {
         DensityMode::Minimal => 0,
         DensityMode::Compact => 7,
@@ -596,6 +623,7 @@ fn draw_ui(f: &mut Frame, app: &mut TuiState) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),           // Top HUD Header + M|K|D + KPIs
+            Constraint::Length(budget_h),    // Optional 1-line Budget Alarm Banner
             Constraint::Min(6),              // Rounded Session Cards Grid
             Constraint::Length(inspector_h), // Selected Session Inspector
             Constraint::Length(1),           // Keybind Footer
@@ -603,11 +631,56 @@ fn draw_ui(f: &mut Frame, app: &mut TuiState) {
         .split(area);
 
     draw_hud_header(f, app, chunks[0]);
-    draw_session_cards(f, app, chunks[1]);
-    if inspector_h > 0 {
-        draw_inspector_panel(f, app, chunks[2]);
+    if budget_h > 0 {
+        draw_budget_banner(f, app, &daily_budget, chunks[1]);
     }
-    draw_footer(f, app, chunks[3]);
+    draw_session_cards(f, app, chunks[2]);
+    if inspector_h > 0 {
+        draw_inspector_panel(f, app, chunks[3]);
+    }
+    draw_footer(f, app, chunks[4]);
+}
+
+fn draw_budget_banner(
+    f: &mut Frame,
+    app: &TuiState,
+    daily: &agentorbit_core::DailyBudgetStatus,
+    area: Rect,
+) {
+    let is_de = app.is_de();
+    let (ico, fg, bg) = match daily.severity {
+        BudgetSeverity::Meltdown => ("🚨", Color::Rgb(255, 110, 102), Color::Rgb(58, 16, 20)),
+        BudgetSeverity::Hot => ("🔥", Color::Rgb(255, 140, 90), Color::Rgb(56, 28, 12)),
+        _ => ("🛸", ACCENT_AMBER, Color::Rgb(48, 34, 10)),
+    };
+    let headline = if app.config.budget_alarm_mode == "subtle" {
+        match (daily.severity, is_de) {
+            (BudgetSeverity::Meltdown, true) => "Budget-Limit erreicht",
+            (BudgetSeverity::Meltdown, false) => "Budget limit reached",
+            (BudgetSeverity::Hot, true) => "Budget bei 90%+",
+            (BudgetSeverity::Hot, false) => "Budget at 90%+",
+            (_, true) => "Budget bei 75%+",
+            (_, false) => "Budget at 75%+",
+        }
+    } else {
+        budget_quip(daily.severity, is_de, daily.peak_percent as usize)
+    };
+    let snooze_hint = if is_de { "[b] 2h stumm" } else { "[b] snooze 2h" };
+    let line = Line::from(vec![
+        Span::styled(
+            format!(" {ico} {headline} "),
+            Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" · {}% ", daily.peak_percent),
+            Style::default().fg(TEXT_PRIMARY).bg(bg),
+        ),
+        Span::styled(
+            format!("· {snooze_hint} "),
+            Style::default().fg(TEXT_MUTED).bg(bg),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), area);
 }
 
 fn draw_hud_header(f: &mut Frame, app: &mut TuiState, area: Rect) {
@@ -882,8 +955,17 @@ fn draw_single_card(
     let recently_done = app.is_recently_done(s, now);
     let is_live = s.state.is_active_or_waiting();
 
+    let sess_budget = evaluate_session_budget(s, &app.config, now);
+    let budget_alert = sess_budget.as_ref().filter(|b| b.severity.is_alert());
+
     let border_color = if is_selected {
         BORDER_SELECTED
+    } else if let Some(b) = budget_alert {
+        match b.severity {
+            BudgetSeverity::Meltdown => ACCENT_CORAL,
+            BudgetSeverity::Hot => Color::Rgb(255, 120, 64),
+            _ => ACCENT_AMBER,
+        }
     } else if s.state == AgentRunState::NeedsInput {
         ACCENT_AMBER
     } else if s.state == AgentRunState::Running {
@@ -947,7 +1029,7 @@ fn draw_single_card(
         ])
         .split(Rect::new(inner.x, inner.y, inner.width, 1));
 
-    let title_line = Line::from(vec![
+    let mut title_spans = vec![
         Span::styled(
             format!(" {ag_code} "),
             Style::default()
@@ -962,7 +1044,20 @@ fn draw_single_card(
                 .fg(if is_selected { Color::White } else { TEXT_PRIMARY })
                 .add_modifier(Modifier::BOLD),
         ),
-    ]);
+    ];
+    if let Some(b) = budget_alert {
+        let (ico, fg) = match b.severity {
+            BudgetSeverity::Meltdown => ("🚨", ACCENT_CORAL),
+            BudgetSeverity::Hot => ("🔥", Color::Rgb(255, 140, 90)),
+            _ => ("⚡", ACCENT_AMBER),
+        };
+        title_spans.push(Span::raw(" "));
+        title_spans.push(Span::styled(
+            format!("{ico}{}%", b.percent),
+            Style::default().fg(fg).add_modifier(Modifier::BOLD),
+        ));
+    }
+    let title_line = Line::from(title_spans);
     f.render_widget(Paragraph::new(title_line).style(Style::default().bg(bg)), top_split[0]);
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(

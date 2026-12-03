@@ -1338,3 +1338,205 @@ body {
   background: var(--mac-blue);
   color: #ffffff;
 }
+
+/* ── Token Budget Alarm (0% Idle CPU: static states + one-shot transform/opacity only) ── */
+.budget-banner {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 10px 6px;
+  padding: 6px 9px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 159, 10, 0.42);
+  background: rgba(255, 159, 10, 0.14);
+  font-size: 11px;
+}
+.budget-banner.sev-warm {
+  border-color: rgba(255, 159, 10, 0.45);
+  background: rgba(255, 159, 10, 0.13);
+}
+.budget-banner.sev-hot {
+  border-color: rgba(255, 107, 53, 0.62);
+  background: rgba(255, 107, 53, 0.17);
+}
+.budget-banner.sev-meltdown {
+  border-color: rgba(255, 69, 58, 0.78);
+  background: rgba(255, 69, 58, 0.2);
+}
+.budget-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+.budget-ico {
+  font-size: 14px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.budget-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.budget-title {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.budget-sub {
+  font-size: 9.5px;
+  color: var(--secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.budget-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.budget-act-btn {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(0, 0, 0, 0.24);
+  color: var(--secondary);
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.budget-act-btn:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.14);
+}
+.budget-sparks {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  display: none;
+}
+.budget-banner.orbit-burst .budget-sparks {
+  display: block;
+}
+.budget-sparks i {
+  position: absolute;
+  bottom: -2px;
+  font-style: normal;
+  font-size: 12px;
+  opacity: 0;
+  will-change: transform, opacity;
+  animation: orbit-spark-rise 1.25s cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+.budget-sparks i:nth-child(1) { left: 16%; animation-delay: 0s; }
+.budget-sparks i:nth-child(2) { left: 48%; animation-delay: 0.12s; }
+.budget-sparks i:nth-child(3) { left: 78%; animation-delay: 0.22s; }
+
+.budget-banner.orbit-burst {
+  animation: orbit-jolt 0.36s ease-out 1;
+}
+.card.budget-warm {
+  border-color: rgba(255, 159, 10, 0.42);
+}
+.card.budget-hot {
+  border-color: rgba(255, 107, 53, 0.62);
+}
+.card.budget-meltdown {
+  border-color: rgba(255, 69, 58, 0.78);
+}
+.card.budget-jolt {
+  animation: orbit-jolt 0.34s ease-out 1;
+}
+.budget-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-family: "SF Mono", ui-monospace, Menlo, monospace;
+  font-size: 9.5px;
+  font-weight: 650;
+}
+.budget-pill.warm {
+  background: rgba(255, 159, 10, 0.18);
+  color: var(--amber);
+}
+.budget-pill.hot {
+  background: rgba(255, 107, 53, 0.22);
+  color: #ff8c5a;
+}
+.budget-pill.meltdown {
+  background: rgba(255, 69, 58, 0.24);
+  color: #ff6961;
+}
+
+@keyframes orbit-jolt {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-3px); }
+  55% { transform: translateX(3px); }
+  80% { transform: translateX(-1.5px); }
+}
+@keyframes orbit-spark-rise {
+  0% { transform: translateY(4px) scale(0.75); opacity: 0; }
+  22% { opacity: 0.95; }
+  100% { transform: translateY(-28px) scale(1.05); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .budget-banner.orbit-burst,
+  .card.budget-jolt,
+  .budget-sparks i {
+    animation: none !important;
+  }
+}
+
+.pref-ico.amber {
+  background: rgba(255, 159, 10, 0.18);
+  color: var(--amber);
+}
+.budget-test-btn {
+  margin-left: auto;
+}
+.support-card {
+  border-color: rgba(255, 159, 10, 0.24);
+  background: linear-gradient(135deg, rgba(255, 159, 10, 0.08), rgba(255, 255, 255, 0.03));
+}
+.support-card-body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.support-desc {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--secondary);
+  flex: 1;
+}
+.support-pill-btn {
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 159, 10, 0.45);
+  background: rgba(255, 159, 10, 0.16);
+  color: #ffd180;
+  font-size: 10.5px;
+  font-weight: 650;
+  padding: 6px 11px;
+  border-radius: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.support-pill-btn:hover {
+  background: rgba(255, 159, 10, 0.28);
+  border-color: rgba(255, 159, 10, 0.72);
+  color: #ffffff;
+}

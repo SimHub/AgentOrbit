@@ -19,6 +19,9 @@ const state = {
   expandedCards: new Set(),
   prevStates: new Map(),
   recentlyCompleted: new Map(), // cardId -> epochSecs
+  lastBudgetSevRank: 0,
+  lastCardBudgetRank: new Map(),
+  budgetTestUntil: 0,
   contextPath: null,
   lastRenderKey: "",
   config: {
@@ -40,6 +43,11 @@ const state = {
     notify_on_completion: true,
     notify_sound: false,
     launch_at_login: false,
+    budget_alarm_mode: "orbit",
+    budget_session_tokens: 500000,
+    budget_daily_tokens: 2000000,
+    budget_daily_usd_cents: 1000,
+    budget_snooze_until_epoch: 0,
     custom_agents: [],
     watched_folders: [],
     checklist: [],
@@ -77,6 +85,15 @@ const I18N = {
     day: "Tag",
     week: "Woche",
     month: "Monat",
+    budgetSubtle: { warm: "Budget bei 75%+", hot: "Budget bei 90%+", meltdown: "Budget-Limit erreicht" },
+    budgetQuips: {
+      warm: ["Triebwerke werden warm", "Token-Tank bei Reserve", "Reisehöhe wird teuer"],
+      hot: ["Hitzeschild aktiv!", "Noch <10% Sprit im Tank", "Wiedereintritt in die Kreditkarte"],
+      meltdown: ["Houston, wir verbrennen Budget!", "Dein Agent kauft die Cloud leer", "Token-Reaktor überkritisch!"],
+    },
+    budgetDaily: "Tag",
+    budgetSession: "Session",
+    budgetPreview: "Vorschau · 0% Idle-CPU",
   },
   en: {
     needs_input: "Input",
@@ -94,6 +111,15 @@ const I18N = {
     day: "Day",
     week: "Week",
     month: "Month",
+    budgetSubtle: { warm: "Budget at 75%+", hot: "Budget at 90%+", meltdown: "Budget limit reached" },
+    budgetQuips: {
+      warm: ["Thrusters warming up", "Token tank running warm", "Entering pricey orbit"],
+      hot: ["Heat shield engaged!", "Less than 10% fuel left", "Re-entry into your wallet"],
+      meltdown: ["Houston, we're burning budget!", "Your agent is buying the cloud", "Token reactor critical!"],
+    },
+    budgetDaily: "Day",
+    budgetSession: "Session",
+    budgetPreview: "Preview · 0% idle CPU",
   },
 };
 
@@ -225,12 +251,14 @@ function fitWindowHeightToContent(targetWidth = null) {
   requestAnimationFrame(() => {
     const header = document.getElementById("hud-header");
     const filterBar = document.getElementById("filter-bar");
+    const budgetBanner = document.getElementById("budget-banner");
     const list = document.getElementById("session-list");
     const footer = document.querySelector(".hud-footer");
     if (!header || !list) return;
 
     const hHeader = header.offsetHeight || 40;
     const hFilter = filterBar && !filterBar.classList.contains("hidden") ? filterBar.offsetHeight : 0;
+    const hBudget = budgetBanner && !budgetBanner.classList.contains("hidden") ? budgetBanner.offsetHeight + 6 : 0;
     const hFooter = footer && getComputedStyle(footer).display !== "none" ? footer.offsetHeight : 0;
 
     // Measure actual children heights (allows shrinking back down cleanly from 7 -> 1 cards!)
@@ -259,7 +287,7 @@ function fitWindowHeightToContent(targetWidth = null) {
     }
 
     const maxH = Math.min(720, Math.round((window.screen?.availHeight || 900) * 0.78));
-    const idealH = Math.max(108, Math.min(maxH, Math.ceil(hHeader + hFilter + contentH + hFooter + 4)));
+    const idealH = Math.max(108, Math.min(maxH, Math.ceil(hHeader + hFilter + hBudget + contentH + hFooter + 4)));
     const width = targetWidth || window.innerWidth;
     if (Math.abs(window.innerHeight - idealH) > 4 || (targetWidth && Math.abs(window.innerWidth - targetWidth) > 4)) {
       tauri.core.invoke("resize_hud", { width, height: idealH }).catch(() => {});
@@ -509,6 +537,18 @@ function syncSettingsUI() {
   document.getElementById("notify-input-checkbox").checked = state.config.notify_on_needs_input !== false;
   document.getElementById("autostart-checkbox").checked = Boolean(state.config.launch_at_login);
 
+  const bmode = state.config.budget_alarm_mode || "orbit";
+  document.querySelectorAll(".budget-mode-opt").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-bmode") === bmode);
+  });
+  setSelectWithCustom("budget-session-select", String(state.config.budget_session_tokens ?? 500000));
+  setSelectWithCustom("budget-daily-tok-select", String(state.config.budget_daily_tokens ?? 2000000));
+  setSelectWithCustom("budget-daily-usd-select", String(state.config.budget_daily_usd_cents ?? 1000));
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const snoozed = Number(state.config.budget_snooze_until_epoch || 0) > nowSecs;
+  const snoozeRow = document.getElementById("budget-snooze-row");
+  if (snoozeRow) snoozeRow.classList.toggle("hidden", !snoozed);
+
   const customList = document.getElementById("custom-list");
   customList.innerHTML = (state.config.custom_agents || [])
     .map(
@@ -640,6 +680,108 @@ function updateLiveTimestamps() {
   });
 }
 
+const SEV_RANK = { ok: 0, warm: 1, hot: 2, meltdown: 3 };
+
+function sevFromPercent(pct) {
+  if (pct >= 100) return "meltdown";
+  if (pct >= 90) return "hot";
+  if (pct >= 75) return "warm";
+  return "ok";
+}
+
+function renderBudgetBanner(nowSecs, dict, density) {
+  const banner = document.getElementById("budget-banner");
+  if (!banner) return;
+
+  const mode = state.config.budget_alarm_mode || "orbit";
+  const isTestPreview = Date.now() < state.budgetTestUntil;
+  const snoozed = !isTestPreview && Number(state.config.budget_snooze_until_epoch || 0) > nowSecs;
+
+  if ((mode === "off" && !isTestPreview) || snoozed || density === "minimal") {
+    banner.classList.add("hidden");
+    if (!isTestPreview) state.lastBudgetSevRank = 0;
+    return;
+  }
+
+  let sev = "ok";
+  let title = "";
+  let sub = "";
+  let icon = "🛸";
+
+  if (isTestPreview) {
+    sev = "meltdown";
+    icon = "🚨";
+    title = mode === "subtle" ? dict.budgetSubtle.meltdown : dict.budgetQuips.meltdown[0];
+    sub = `112% · ${dict.budgetPreview}`;
+  } else {
+    let dayTok = 0;
+    let dayUsd = 0;
+    let worstSessPct = 0;
+    let worstSessProj = "";
+    const sessLim = Number(state.config.budget_session_tokens || 0);
+    const dayTokLim = Number(state.config.budget_daily_tokens || 0);
+    const dayUsdLim = Number(state.config.budget_daily_usd_cents || 0) / 100;
+
+    for (const item of state.snapshots) {
+      const s = item.snapshot;
+      const tok = s.usage?.session_total_tokens || 0;
+      const ts = s.last_updated_epoch || 0;
+      if (ts > 0 && nowSecs - ts <= 86_400) {
+        dayTok += tok;
+        dayUsd += typeof item.cost_usd === "number" ? item.cost_usd : parseCostUsd(item.cost_display);
+      }
+      if (sessLim > 0 && tok > 0) {
+        const sp = Math.min(999, Math.round((tok / sessLim) * 100));
+        if (sp > worstSessPct) {
+          worstSessPct = sp;
+          worstSessProj = s.project_name || "";
+        }
+      }
+    }
+
+    const tokPct = dayTokLim > 0 ? Math.min(999, Math.round((dayTok / dayTokLim) * 100)) : 0;
+    const usdPct = dayUsdLim > 0 ? Math.min(999, Math.round((dayUsd / dayUsdLim) * 100)) : 0;
+    const peak = Math.max(tokPct, usdPct, worstSessPct);
+    sev = sevFromPercent(peak);
+
+    if (sev === "ok") {
+      banner.classList.add("hidden");
+      state.lastBudgetSevRank = 0;
+      return;
+    }
+
+    icon = sev === "meltdown" ? "🚨" : sev === "hot" ? "🔥" : "🛸";
+    if (mode === "subtle") {
+      title = dict.budgetSubtle[sev];
+    } else {
+      const list = dict.budgetQuips[sev];
+      title = list[peak % list.length];
+    }
+    const parts = [];
+    if (tokPct >= 75) parts.push(`${dict.budgetDaily} ${fmtTokens(dayTok)}/${fmtTokens(dayTokLim)} (${tokPct}%)`);
+    if (usdPct >= 75) parts.push(`~$${dayUsd.toFixed(2)}/$${dayUsdLim.toFixed(0)} (${usdPct}%)`);
+    if (worstSessPct >= 75) parts.push(`${dict.budgetSession} ${worstSessProj} (${worstSessPct}%)`);
+    sub = parts.join(" · ");
+  }
+
+  const rank = SEV_RANK[sev] || 0;
+  const shouldBurst = (mode === "orbit" || isTestPreview) && rank > state.lastBudgetSevRank;
+  state.lastBudgetSevRank = rank;
+
+  banner.classList.remove("hidden", "sev-warm", "sev-hot", "sev-meltdown");
+  banner.classList.add(`sev-${sev}`);
+  document.getElementById("budget-ico").textContent = icon;
+  document.getElementById("budget-title").textContent = title;
+  document.getElementById("budget-sub").textContent = sub;
+
+  if (shouldBurst) {
+    banner.classList.remove("orbit-burst");
+    void banner.offsetWidth;
+    banner.classList.add("orbit-burst");
+    setTimeout(() => banner.classList.remove("orbit-burst"), 1450);
+  }
+}
+
 function render(force = false) {
   const list = document.getElementById("session-list");
   const orb = document.getElementById("status-orb");
@@ -683,6 +825,7 @@ function render(force = false) {
   }
 
   const nowSecs = Math.floor(Date.now() / 1000);
+  renderBudgetBanner(nowSecs, dict, density);
   // Track live running -> idle completions BEFORE filtering so "✓ Fertig" stays visible in Active mode!
   for (const item of state.snapshots) {
     const s = item.snapshot;
@@ -731,6 +874,11 @@ function render(force = false) {
     l: resolvedLang(),
     c: state.config.context_window_override,
     sc: state.config.show_cost_estimate,
+    bm: state.config.budget_alarm_mode,
+    bs: state.config.budget_session_tokens,
+    bd: state.config.budget_daily_tokens,
+    bu: state.config.budget_daily_usd_cents,
+    bz: state.config.budget_snooze_until_epoch > nowSecs,
     exp: Array.from(state.expandedCards),
     doneIds: Array.from(state.recentlyCompleted.keys()),
     v: visible,
@@ -768,7 +916,23 @@ function render(force = false) {
         ? dict.done
         : s.interaction_reason || dict[s.state] || s.state;
       const pillCls = recentlyFinished ? "done-badge" : s.state;
-      const cardExtraCls = recentlyFinished ? "recently-done" : "";
+      const sb = item.session_budget;
+      const sbActive =
+        sb &&
+        sb.severity &&
+        sb.severity !== "ok" &&
+        state.config.budget_alarm_mode !== "off" &&
+        Number(state.config.budget_snooze_until_epoch || 0) <= nowSecs;
+      const sbRank = sbActive ? SEV_RANK[sb.severity] || 0 : 0;
+      const prevSbRank = state.lastCardBudgetRank.get(cardId) || 0;
+      const joltCls =
+        sbActive && state.config.budget_alarm_mode === "orbit" && sbRank > prevSbRank ? "budget-jolt" : "";
+      state.lastCardBudgetRank.set(cardId, sbRank);
+      const cardBudgetCls = sbActive ? `budget-${sb.severity} ${joltCls}` : "";
+      const cardExtraCls = `${recentlyFinished ? "recently-done" : ""} ${cardBudgetCls}`.trim();
+      const budgetPill = sbActive
+        ? `<span class="budget-pill ${sb.severity}" title="${dict.budgetSession}: ${fmtTokens(sb.used_tokens)} / ${fmtTokens(sb.limit_tokens)}">${sb.severity === "meltdown" ? "🚨" : sb.severity === "hot" ? "🔥" : "⚡"}${sb.percent}%</span>`
+        : "";
 
       const effortBadge = s.reasoning_effort
         ? `<span class="effort-badge">${s.reasoning_effort}</span>`
@@ -867,6 +1031,7 @@ function render(force = false) {
               <div class="meta">
                 <span class="model-badge ${modelBadgeClass(s.model_name)}" title="${s.model_name}">${s.model_name}</span>
                 ${effortBadge}
+                ${budgetPill}
                 ${branch}
                 ${timeLabel}
               </div>
@@ -1152,6 +1317,66 @@ document.getElementById("notify-input-checkbox").addEventListener("change", (e) 
 document.getElementById("autostart-checkbox").addEventListener("change", (e) => {
   state.config.launch_at_login = e.target.checked;
   persistConfig();
+});
+
+document.querySelectorAll(".budget-mode-opt").forEach((b) => {
+  b.addEventListener("click", () => {
+    state.config.budget_alarm_mode = b.getAttribute("data-bmode") || "orbit";
+    state.lastBudgetSevRank = 0;
+    syncSettingsUI();
+    persistConfig();
+    render(true);
+  });
+});
+document.getElementById("budget-session-select").addEventListener("change", (e) => {
+  state.config.budget_session_tokens = Number(e.target.value) || 0;
+  state.lastBudgetSevRank = 0;
+  persistConfig();
+  render(true);
+});
+document.getElementById("budget-daily-tok-select").addEventListener("change", (e) => {
+  state.config.budget_daily_tokens = Number(e.target.value) || 0;
+  state.lastBudgetSevRank = 0;
+  persistConfig();
+  render(true);
+});
+document.getElementById("budget-daily-usd-select").addEventListener("change", (e) => {
+  state.config.budget_daily_usd_cents = Number(e.target.value) || 0;
+  state.lastBudgetSevRank = 0;
+  persistConfig();
+  render(true);
+});
+
+function snoozeBudget(seconds) {
+  state.budgetTestUntil = 0;
+  state.config.budget_snooze_until_epoch = seconds > 0 ? Math.floor(Date.now() / 1000) + seconds : 0;
+  state.lastBudgetSevRank = 0;
+  syncSettingsUI();
+  persistConfig();
+  render(true);
+  fitWindowHeightToContent();
+}
+document.getElementById("budget-snooze-2h").addEventListener("click", () => snoozeBudget(7200));
+document.getElementById("budget-snooze-day").addEventListener("click", () => snoozeBudget(43200));
+document.getElementById("budget-unsnooze-btn").addEventListener("click", () => snoozeBudget(0));
+document.getElementById("budget-test-btn").addEventListener("click", () => {
+  state.lastBudgetSevRank = 0;
+  state.budgetTestUntil = Date.now() + 5000;
+  openSettings(false);
+  render(true);
+  fitWindowHeightToContent();
+  setTimeout(() => {
+    if (Date.now() >= state.budgetTestUntil) {
+      state.budgetTestUntil = 0;
+      render(true);
+      fitWindowHeightToContent();
+    }
+  }, 5100);
+});
+document.getElementById("support-btn").addEventListener("click", () => {
+  if (tauri?.core) {
+    tauri.core.invoke("open_external_url", { url: "https://ko-fi.com/simhub" }).catch(() => {});
+  }
 });
 
 document.getElementById("add-custom-btn").addEventListener("click", () => {

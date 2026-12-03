@@ -49,6 +49,16 @@ pub struct OrbitConfig {
     pub notify_sound: bool,
     #[serde(default)]
     pub launch_at_login: bool,
+    #[serde(default = "default_budget_alarm_mode")]
+    pub budget_alarm_mode: String, // "off" | "subtle" | "orbit"
+    #[serde(default = "default_budget_session_tokens")]
+    pub budget_session_tokens: u64, // 0 = off
+    #[serde(default = "default_budget_daily_tokens")]
+    pub budget_daily_tokens: u64, // 0 = off
+    #[serde(default = "default_budget_daily_usd_cents")]
+    pub budget_daily_usd_cents: u32, // 0 = off (1000 = $10.00)
+    #[serde(default)]
+    pub budget_snooze_until_epoch: i64,
     #[serde(default)]
     pub custom_agents: Vec<CustomAgentConfig>,
     #[serde(default)]
@@ -84,6 +94,18 @@ fn default_hotkey_off() -> String {
 fn default_true() -> bool {
     true
 }
+fn default_budget_alarm_mode() -> String {
+    "orbit".to_string()
+}
+fn default_budget_session_tokens() -> u64 {
+    500_000
+}
+fn default_budget_daily_tokens() -> u64 {
+    2_000_000
+}
+fn default_budget_daily_usd_cents() -> u32 {
+    1000
+}
 
 impl Default for OrbitConfig {
     fn default() -> Self {
@@ -106,6 +128,11 @@ impl Default for OrbitConfig {
             notify_on_completion: true,
             notify_sound: false,
             launch_at_login: false,
+            budget_alarm_mode: default_budget_alarm_mode(),
+            budget_session_tokens: default_budget_session_tokens(),
+            budget_daily_tokens: default_budget_daily_tokens(),
+            budget_daily_usd_cents: default_budget_daily_usd_cents(),
+            budget_snooze_until_epoch: 0,
             custom_agents: Vec::new(),
             watched_folders: Vec::new(),
             checklist: Vec::new(),

@@ -1,7 +1,9 @@
 use agentorbit_core::{
-    default_config_path, discover_default_agents, estimate_cost, load_config_from, now_epoch_secs,
+    budget_quip, default_config_path, discover_default_agents, estimate_cost,
+    evaluate_daily_budget, evaluate_session_budget, load_config_from, now_epoch_secs,
     save_config_to, scan_agents_with_config, snap_to_grid, watch_paths_for, AgentRunState,
-    AgentSnapshot, DiscoveredAgents, OrbitConfig, OrbitWatcher,
+    AgentSnapshot, BudgetSeverity, DiscoveredAgents, OrbitConfig, OrbitWatcher,
+    SessionBudgetStatus,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -51,6 +53,8 @@ impl Drop for InFlightGuard {
 pub struct EnrichedSnapshot {
     pub snapshot: AgentSnapshot,
     pub cost_display: Option<String>,
+    pub cost_usd: Option<f64>,
+    pub session_budget: Option<SessionBudgetStatus>,
 }
 
 fn collect_enriched() -> (OrbitConfig, Vec<std::path::PathBuf>, Vec<EnrichedSnapshot>) {
@@ -77,14 +81,19 @@ fn collect_enriched() -> (OrbitConfig, Vec<std::path::PathBuf>, Vec<EnrichedSnap
     let enriched = snapshots
         .into_iter()
         .map(|snapshot| {
+            let est = estimate_cost(&snapshot.usage, &snapshot.model_name);
+            let cost_usd = est.as_ref().map(|c| c.amount_usd);
             let cost_display = if config.show_cost_estimate {
-                estimate_cost(&snapshot.usage, &snapshot.model_name).map(|c| c.formatted())
+                est.map(|c| c.formatted())
             } else {
                 None
             };
+            let session_budget = evaluate_session_budget(&snapshot, &config, now);
             EnrichedSnapshot {
                 snapshot,
                 cost_display,
+                cost_usd,
+                session_budget,
             }
         })
         .collect();
@@ -260,6 +269,40 @@ fn open_project(path: String, target: Option<String>) -> Result<(), String> {
         return Ok(());
     }
 
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err("Only https:// URLs are allowed".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     #[allow(unreachable_code)]
     Ok(())
 }
@@ -500,6 +543,9 @@ fn spawn_background_watcher(app: AppHandle) {
             .any(|i| i.snapshot.state.is_active_or_waiting());
         let mut last_payload_json = serde_json::to_string(&initial).unwrap_or_default();
         let mut last_scan_at = Instant::now();
+        let init_snaps: Vec<AgentSnapshot> = initial.iter().map(|i| i.snapshot.clone()).collect();
+        let mut prev_budget_severity =
+            evaluate_daily_budget(&init_snaps, &init_cfg, now_epoch_secs()).severity;
 
         update_tray_badge(&app, &init_cfg, &initial);
         let _ = app.emit("agentorbit://snapshots", &initial);
@@ -581,6 +627,39 @@ fn spawn_background_watcher(app: AppHandle) {
                     }
                 }
                 prev_states.insert(id, (s.state, s.active_since_epoch));
+            }
+
+            if config.budget_alarm_mode != "off" {
+                let raw_snaps: Vec<AgentSnapshot> =
+                    current.iter().map(|i| i.snapshot.clone()).collect();
+                let daily = evaluate_daily_budget(&raw_snaps, &config, now);
+                if daily.severity > prev_budget_severity
+                    && matches!(
+                        daily.severity,
+                        BudgetSeverity::Hot | BudgetSeverity::Meltdown
+                    )
+                {
+                    let is_de = config.lang != "en";
+                    let quip = budget_quip(daily.severity, is_de, daily.peak_percent as usize);
+                    let title = if daily.severity == BudgetSeverity::Meltdown {
+                        if is_de {
+                            "AgentOrbit: Token-Budget-Alarm!"
+                        } else {
+                            "AgentOrbit: Token Budget Meltdown!"
+                        }
+                    } else if is_de {
+                        "AgentOrbit: Budget bei 90%+"
+                    } else {
+                        "AgentOrbit: Budget at 90%+"
+                    };
+                    let body = format!("{quip} ({}%)", daily.peak_percent);
+                    let mut builder = app.notification().builder().title(title).body(body);
+                    if config.notify_sound {
+                        builder = builder.sound("default");
+                    }
+                    let _ = builder.show();
+                }
+                prev_budget_severity = daily.severity;
             }
 
             update_tray_badge(&app, &config, &current);
@@ -675,7 +754,8 @@ pub fn run() {
             resize_hud,
             snap_hud_to_grid,
             toggle_hud_visibility,
-            open_project
+            open_project,
+            open_external_url
         ])
         .run(tauri::generate_context!())
         .expect("error while running AgentOrbit");

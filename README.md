@@ -36,6 +36,7 @@ A tiny, blazing-fast, **unsigned & cross-platform** (macOS, Linux, Windows) **De
 - **Live Agent Checklists & Smart `✓ Done`:** Extracts live step checklists (`update_steps`, `update_plan`, `TodoWrite`) and recently edited files/commands, resets automatically on new turns, and keeps newly finished tasks visible for 5 minutes in `Active Only` mode.
 - **3-Mode Project Scope & Colored Badges:** Switch between `Single`, `Active Only`, and `All` (`a` in TUI or configurable global hotkey in HUD), with color-coded agent (`AG`/`CX`/`CL`/`OC`/`LM`/`PI`) and model-family badges (Gemini, Claude, GPT/Codex, Local).
 - **Layout-Aware Global Hotkeys & Notifications:** Supports QWERTZ/QWERTY keyboard layouts with conflict detection, native notifications (`Needs Input` & `Active → Done` with optional sound), and 1-click project launching.
+- **Visual Token Budget Alarm (0% Idle CPU):** Configurable per-session & daily (`Tokens` / `~$`) limits with 3 modes (`Off` / `Subtle` / `Orbit-Alarm`), one-shot GPU-composited effects, funny space quips, 1-click snooze (`2h` / `Today` or `b` in TUI), and instant preview test — zero extra polling or idle overhead.
 - **Unsigned, Local & Read-Only:** No Apple Developer ID or App Store signing required. SQLite databases are opened strictly read-only; symlinks are resolved recursively for reliable watching even on external SSDs.
 
 ## Funktionen (DE)
@@ -46,6 +47,7 @@ A tiny, blazing-fast, **unsigned & cross-platform** (macOS, Linux, Windows) **De
 - **Sofortige Live-Erkennung laufender Tasks:** Erkennt bereits laufende Tasks direkt beim Start inkl. echter bisheriger Laufzeit (`⏱`) und `ETA ~…` – ohne erst einen neuen Task starten zu müssen.
 - **Live-Checklisten & intelligentes `✓ Fertig`:** Zeigt Fortschritte aus Antigravity, Codex und Claude Code in Echtzeit an, räumt bei neuen Tasks automatisch auf und hält gerade abgeschlossene Tasks 5 Min. lang in `Alle Aktiven` sichtbar.
 - **3-stufiger Projekt-Scope & farbige Badges:** `Einzeln`, `Alle Aktiven` oder `Alle`, mit farbigen Agent- & Modell-Badges, zweisprachiger UI (`Auto` / `DE` / `EN`) und optionaler `~$`-Kostenschätzung.
+- **Visueller Token-Budget-Alarm (0 % Idle-CPU):** Konfigurierbare Session- & Tages-Limits (`Tokens` & `~$`) in 3 Stilen (`Aus` / `Dezent` / `Orbit-Alarm`) mit One-Shot-Effekt, witzigen Cockpit-Sprüchen, 1-Klick-Snooze (`2h` / `Heute` bzw. `b` in der TUI) und Test-Vorschau – ohne Zusatz-Polling oder Hintergrundlast.
 - **Signaturfrei & Read-Only:** Läuft komplett lokal ohne Apple-Signatur/Quarantäne auf macOS, Linux und Windows.
 
 ---
@@ -94,6 +96,7 @@ Download the portable archive for your OS from [GitHub Releases](https://github.
 | `a` | Cycle Scope (`Single` / `Active` / `All`) |
 | `f` or `1` / `2` / `3` | Filter (`All` / `Active` / `Needs Input`) |
 | `m` / `c` / `d` | View density (`Minimal` / `Compact` / `Detail`) |
+| `b` | Toggle 2h Token Budget Alarm snooze |
 | `r` | Manual refresh |
 | `q` / `Esc` | Quit |
 | **Mouse** | Click card to select · Double-click to open · Scroll wheel · Click `M`/`K`/`D` & Scope |
@@ -130,6 +133,10 @@ cargo build --release --workspace
 - Legacy macOS-only Swift v1 remains preserved on the `v1.x` release history.
 
 ---
+
+## Support
+
+AgentOrbit is **100% free, local, and MIT-licensed** — no accounts, no paywalls, no feature gating. If the Token Budget Alarm or HUD saved you time or API credits, you can voluntarily buy me a coffee on [Ko-fi](https://ko-fi.com/simhub).
 
 ## License
 

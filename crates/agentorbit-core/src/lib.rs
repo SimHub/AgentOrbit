@@ -1,4 +1,5 @@
 pub mod antigravity;
+pub mod budget;
 pub mod codex;
 pub mod config;
 pub mod cost;
@@ -10,6 +11,10 @@ pub mod sqlite;
 pub mod watcher;
 
 pub use antigravity::read_antigravity_sessions;
+pub use budget::{
+    budget_quip, evaluate_daily_budget, evaluate_session_budget, BudgetSeverity, DailyBudgetStatus,
+    SessionBudgetStatus,
+};
 pub use codex::read_codex_sessions;
 pub use config::{
     default_config_path, load_config_from, resolve_watched_folders, save_config_to, snap_to_grid,
