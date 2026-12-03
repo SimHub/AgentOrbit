@@ -47,10 +47,19 @@ pub fn db_file_stamp(db_path: &Path) -> Option<DbFileStamp> {
 }
 
 /// Encodes a filesystem path for use in a SQLite `file:` URI.
+/// Strips Windows extended-length verbatim prefixes (`\\?\` and `\\?\UNC\`)
+/// returned by `std::fs::canonicalize` so SQLite URI parsing succeeds on Windows.
 fn sqlite_uri_encode(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let mut encoded = String::with_capacity(raw.len() + 16);
-    for ch in raw.chars() {
+    let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    let mut encoded = String::with_capacity(normalized.len() + 16);
+    for ch in normalized.chars() {
         match ch {
             '%' => encoded.push_str("%25"),
             '?' => encoded.push_str("%3F"),
@@ -168,5 +177,17 @@ mod tests {
         let _ = fs::remove_file(&db_path);
         let _ = fs::remove_file(wal_path_for(&db_path));
         let _ = fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[test]
+    fn sqlite_uri_encode_strips_windows_verbatim_prefix() {
+        assert_eq!(
+            sqlite_uri_encode(Path::new(r"\\?\C:\Users\dev\my db#1.sqlite")),
+            "C:/Users/dev/my db%231.sqlite"
+        );
+        assert_eq!(
+            sqlite_uri_encode(Path::new(r"\\?\UNC\server\share\state.db")),
+            "//server/share/state.db"
+        );
     }
 }
