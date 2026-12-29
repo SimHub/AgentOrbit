@@ -113,6 +113,7 @@ enum DensityMode {
     Minimal,
     Compact,
     Detail,
+    Bar,
 }
 
 impl DensityMode {
@@ -120,6 +121,7 @@ impl DensityMode {
         match s {
             "minimal" => Self::Minimal,
             "detail" => Self::Detail,
+            "bar" => Self::Bar,
             _ => Self::Compact,
         }
     }
@@ -139,6 +141,7 @@ struct TuiState {
     btn_m: Option<Rect>,
     btn_k: Option<Rect>,
     btn_d: Option<Rect>,
+    btn_l: Option<Rect>,
     last_click: Option<(usize, Instant)>,
     pending_g: bool,
     search_mode: bool,
@@ -160,7 +163,11 @@ impl TuiState {
             .map(|s| (s.id(), s.active_since_epoch.unwrap_or(now)))
             .collect();
         let scope = ScopeMode::from_str(&config.project_scope);
-        let density = DensityMode::from_str(&config.density);
+        let density = if config.menu_bar_only {
+            DensityMode::Bar
+        } else {
+            DensityMode::from_str(&config.density)
+        };
         Self {
             snapshots,
             config,
@@ -175,6 +182,7 @@ impl TuiState {
             btn_m: None,
             btn_k: None,
             btn_d: None,
+            btn_l: None,
             last_click: None,
             pending_g: false,
             search_mode: false,
@@ -510,6 +518,7 @@ pub fn run_tui() -> io::Result<()> {
                         KeyCode::Char('m') => app.density = DensityMode::Minimal,
                         KeyCode::Char('c') => app.density = DensityMode::Compact,
                         KeyCode::Char('d') => app.density = DensityMode::Detail,
+                        KeyCode::Char('L') | KeyCode::Char('B') => app.density = DensityMode::Bar,
                         KeyCode::Char('b') => {
                             let now = now_epoch_secs();
                             if app.config.budget_snooze_until_epoch > now {
@@ -561,6 +570,8 @@ pub fn run_tui() -> io::Result<()> {
                             app.density = DensityMode::Compact;
                         } else if hit_rect(app.btn_d, x, y) {
                             app.density = DensityMode::Detail;
+                        } else if hit_rect(app.btn_l, x, y) {
+                            app.density = DensityMode::Bar;
                         } else if hit_rect(app.btn_scope, x, y) {
                             app.scope = app.scope.next();
                             app.clamp_selection();
@@ -613,8 +624,29 @@ fn draw_ui(f: &mut Frame, app: &mut TuiState) {
     let daily_budget = evaluate_daily_budget(&app.snapshots, &app.config, now);
     let budget_h: u16 = if daily_budget.severity.is_alert() { 1 } else { 0 };
 
+    if app.density == DensityMode::Bar {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),        // Top HUD Header + M|K|D|L + KPIs
+                Constraint::Length(budget_h), // Optional 1-line Budget Alarm Banner
+                Constraint::Length(3),        // Single-row Colored Task Status Strip
+                Constraint::Min(0),           // Clean unobstructed canvas
+                Constraint::Length(1),        // Keybind Footer
+            ])
+            .split(area);
+
+        draw_hud_header(f, app, chunks[0]);
+        if budget_h > 0 {
+            draw_budget_banner(f, app, &daily_budget, chunks[1]);
+        }
+        draw_status_bar_strip(f, app, chunks[2]);
+        draw_footer(f, app, chunks[4]);
+        return;
+    }
+
     let inspector_h = match app.density {
-        DensityMode::Minimal => 0,
+        DensityMode::Minimal | DensityMode::Bar => 0,
         DensityMode::Compact => 7,
         DensityMode::Detail => 9,
     };
@@ -816,6 +848,7 @@ fn draw_hud_header(f: &mut Frame, app: &mut TuiState, area: Rect) {
         Span::styled(" M ", seg_style(app.density == DensityMode::Minimal)),
         Span::styled(" K ", seg_style(app.density == DensityMode::Compact)),
         Span::styled(" D ", seg_style(app.density == DensityMode::Detail)),
+        Span::styled(" L ", seg_style(app.density == DensityMode::Bar)),
         Span::raw(" "),
     ];
 
@@ -829,16 +862,18 @@ fn draw_hud_header(f: &mut Frame, app: &mut TuiState, area: Rect) {
 
     let bar_split = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(20), Constraint::Length(24)])
+        .constraints([Constraint::Min(20), Constraint::Length(27)])
         .split(inner);
 
-    // Record exact hit-test rects for mouse clicks on Scope, M, K, D
+    // Record exact hit-test rects for mouse clicks on Scope, M, K, D, L
     let rb = bar_split[1];
     let right_end = rb.x + rb.width;
-    let d_x = right_end.saturating_sub(4);
+    let l_x = right_end.saturating_sub(4);
+    let d_x = l_x.saturating_sub(3);
     let k_x = d_x.saturating_sub(3);
     let m_x = k_x.saturating_sub(3);
     let sc_x = m_x.saturating_sub(scope_w + 1);
+    app.btn_l = Some(Rect::new(l_x, rb.y, 3, 1));
     app.btn_d = Some(Rect::new(d_x, rb.y, 3, 1));
     app.btn_k = Some(Rect::new(k_x, rb.y, 3, 1));
     app.btn_m = Some(Rect::new(m_x, rb.y, 3, 1));
@@ -853,6 +888,93 @@ fn draw_hud_header(f: &mut Frame, app: &mut TuiState, area: Rect) {
             .alignment(Alignment::Right)
             .style(Style::default().bg(BG_CARD)),
         bar_split[1],
+    );
+}
+
+fn draw_status_bar_strip(f: &mut Frame, app: &mut TuiState, area: Rect) {
+    app.card_rects.clear();
+    app.grid_cols = 1;
+    let is_de = app.is_de();
+    let now = now_epoch_secs();
+    let spin = SPINNER[app.tick % SPINNER.len()];
+    let visible: Vec<AgentSnapshot> = app.filtered().into_iter().cloned().collect();
+
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_SUBTLE))
+        .style(Style::default().bg(BG_CARD))
+        .padding(Padding::horizontal(1));
+    let inner = outer.inner(area);
+    f.render_widget(outer, area);
+
+    if visible.is_empty() {
+        let msg = if is_de {
+            "○ Bereit - keine aktiven Tasks (m/c/d für Karten-Ansicht)"
+        } else {
+            "○ Ready - no active tasks (m/c/d for card view)"
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(msg, Style::default().fg(TEXT_MUTED))))
+                .style(Style::default().bg(BG_CARD)),
+            inner,
+        );
+        return;
+    }
+
+    let mut spans: Vec<Span> = Vec::new();
+    let mut cursor_x = inner.x;
+    let max_x = inner.x + inner.width;
+    let mut hidden_count: usize = 0;
+
+    for (idx, snap) in visible.iter().enumerate() {
+        let recently_done = app.is_recently_done(snap, now);
+        let (glyph, fg, bg) = if snap.state == AgentRunState::NeedsInput {
+            ("!", ACCENT_AMBER, Color::Rgb(58, 40, 12))
+        } else if snap.state == AgentRunState::Running {
+            (spin, ACCENT_CYAN, Color::Rgb(14, 42, 62))
+        } else if recently_done {
+            ("✓", ACCENT_EMERALD, Color::Rgb(16, 52, 30))
+        } else {
+            ("○", TEXT_MUTED, BG_PILL_DARK)
+        };
+
+        let is_selected = idx == app.selected;
+        let chip_txt = format!(" {glyph} {} ", snap.project_name);
+        let chip_w = chip_txt.chars().count() as u16;
+        if cursor_x + chip_w + 5 > max_x && idx > 0 {
+            hidden_count = visible.len() - idx;
+            break;
+        }
+
+        let style = if is_selected {
+            Style::default()
+                .fg(Color::White)
+                .bg(ACCENT_BLUE)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(fg)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD)
+        };
+
+        app.card_rects.push((Rect::new(cursor_x, inner.y, chip_w, 1), idx));
+        spans.push(Span::styled(chip_txt, style));
+        spans.push(Span::raw(" "));
+        cursor_x = cursor_x.saturating_add(chip_w + 1);
+    }
+
+    if hidden_count > 0 {
+        spans.push(Span::styled(
+            format!(" +{hidden_count} "),
+            Style::default().fg(TEXT_MUTED).bg(BG_PILL_DARK),
+        ));
+    }
+
+    f.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(BG_CARD)),
+        inner,
     );
 }
 
@@ -893,7 +1015,7 @@ fn draw_session_cards(f: &mut Frame, app: &mut TuiState, area: Rect) {
     app.grid_cols = cols;
 
     let card_h: u16 = match app.density {
-        DensityMode::Minimal => 4,
+        DensityMode::Minimal | DensityMode::Bar => 4,
         DensityMode::Compact => 6,
         DensityMode::Detail => 7,
     };
@@ -1780,7 +1902,7 @@ fn draw_footer(f: &mut Frame, app: &TuiState, area: Rect) {
         Span::styled(if is_de { " Suche " } else { " Find " }, lbl),
         Span::styled(" a ", keycap),
         Span::styled(" Scope ", lbl),
-        Span::styled(" m/c/d ", keycap),
+        Span::styled(" m/c/d/L ", keycap),
         Span::styled(if is_de { " Ansicht " } else { " View " }, lbl),
         Span::styled(" ↵ ", keycap),
         Span::styled(if is_de { " Öffnen " } else { " Open " }, lbl),

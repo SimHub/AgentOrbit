@@ -23,10 +23,19 @@
         </div>
 
         <div class="controls">
-          <div class="mini-seg" title="Ansicht: Mini-Preview (M) · Kompakt (K) · Detail (D)">
+          <div class="mini-seg" title="Ansicht: Mini (M) · Kompakt (K) · Detail (D) · Nur Menüleiste (L)">
             <button class="mini-seg-btn quick-density" data-density="minimal">M</button>
             <button class="mini-seg-btn quick-density active" data-density="compact">K</button>
             <button class="mini-seg-btn quick-density" data-density="detail">D</button>
+            <button id="bar-mode-btn" class="mini-seg-btn quick-bar" title="Nur Menüleiste (farbige Status-Icons: Orange Eingabe · Blau Aktiv · Grün Fertig)">
+              <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+                <rect x="1.5" y="2.5" width="13" height="4.2" rx="1.6"/>
+                <circle cx="5.2" cy="4.6" r="0.9" fill="currentColor" stroke="none"/>
+                <circle cx="8" cy="4.6" r="0.9" fill="currentColor" stroke="none"/>
+                <circle cx="10.8" cy="4.6" r="0.9" fill="currentColor" stroke="none"/>
+                <line x1="3.5" y1="12" x2="12.5" y2="12" stroke-opacity="0.35"/>
+              </svg>
+            </button>
           </div>
           <button id="autosize-btn" class="tool-btn" title="Auto-Größe">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
@@ -126,12 +135,14 @@
                   <button class="mac-seg-btn density-opt" data-density="minimal">Minimal</button>
                   <button class="mac-seg-btn density-opt active" data-density="compact">Kompakt</button>
                   <button class="mac-seg-btn density-opt" data-density="detail">Detail</button>
+                  <button class="mac-seg-btn bar-opt" data-bar="true" title="HUD ausblenden und nur farbige Status-Icons oben in der Menüleiste zeigen">Leiste</button>
                 </div>
               </div>
               <div class="pref-row">
                 <span id="lbl-tray">Menüleiste</span>
-                <div class="mac-seg">
-                  <button class="mac-seg-btn tray-opt" data-tray="icon">Nur Icon</button>
+                <div class="mac-seg compact">
+                  <button class="mac-seg-btn tray-opt" data-tray="icon">Icon</button>
+                  <button class="mac-seg-btn tray-opt" data-tray="status_icons" title="Farbige Status-Icons pro Task: Orange Eingabe · Blau Aktiv · Grün Fertig">Status-Icons</button>
                   <button class="mac-seg-btn tray-opt active" data-tray="project">Projekt</button>
                   <button class="mac-seg-btn tray-opt" data-tray="project_model">Projekt · Model</button>
                 </div>

@@ -16,7 +16,9 @@ pub struct OrbitConfig {
     #[serde(default = "default_density")]
     pub density: String,
     #[serde(default = "default_tray_style")]
-    pub tray_style: String, // "icon" | "project" | "project_model"
+    pub tray_style: String, // "icon" | "status_icons" | "project" | "project_model"
+    #[serde(default)]
+    pub menu_bar_only: bool,
     #[serde(default = "default_lang")]
     pub lang: String, // "auto" | "en" | "de"
     #[serde(default = "default_opacity")]
@@ -112,6 +114,7 @@ impl Default for OrbitConfig {
         Self {
             density: default_density(),
             tray_style: default_tray_style(),
+            menu_bar_only: false,
             lang: default_lang(),
             opacity: default_opacity(),
             context_window_override: 0,
@@ -249,7 +252,8 @@ mod tests {
 
         let mut cfg = OrbitConfig::default();
         cfg.density = "detail".to_string();
-        cfg.tray_style = "project_model".to_string();
+        cfg.tray_style = "status_icons".to_string();
+        cfg.menu_bar_only = true;
         cfg.context_window_override = 500_000;
         cfg.hotkey_hud = "alt+space".to_string();
         cfg.notify_sound = true;

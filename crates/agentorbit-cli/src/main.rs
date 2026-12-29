@@ -2,8 +2,9 @@ mod mcp;
 mod tui;
 
 use agentorbit_core::{
-    default_config_path, detect_git_branch, estimate_cost, load_config_from, resolve_path,
-    scan_agents_with_config, watch_paths_for, AgentSnapshot, OrbitWatcher,
+    default_config_path, detect_git_branch, estimate_cost, load_config_from, now_epoch_secs,
+    resolve_path, scan_agents_with_config, watch_paths_for, AgentRunState, AgentSnapshot,
+    OrbitWatcher, TaskStepStatus,
 };
 use std::env;
 use std::time::Duration;
@@ -19,7 +20,13 @@ fn main() {
         }
         "--help" | "-h" | "help" => {
             println!("AgentOrbit v{}", env!("CARGO_PKG_VERSION"));
-            println!("Usage: agentorbit <tui|scan|watch|branch|mcp|--version> [--json]");
+            println!("Usage: agentorbit <tui|bar|scan|watch|branch|mcp|--version> [--json|--ansi]");
+        }
+        "bar" => {
+            let use_ansi = args.iter().any(|a| a == "--ansi");
+            let cfg = load_config_from(&default_config_path());
+            let (_, snapshots) = scan_agents_with_config(&cfg, 8);
+            render_status_bar(&snapshots, use_ansi);
         }
         "mcp" => {
             if let Err(err) = mcp::run_mcp_server() {
@@ -61,6 +68,72 @@ fn main() {
             render_snapshots(&snapshots, as_json);
         }
     }
+}
+
+fn render_status_bar(snapshots: &[AgentSnapshot], use_ansi: bool) {
+    let now = now_epoch_secs();
+    let mut parts: Vec<String> = Vec::new();
+    let mut entries: Vec<(u8, &AgentSnapshot)> = snapshots
+        .iter()
+        .filter_map(|s| {
+            let all_done = !s.task_steps.is_empty()
+                && s.task_steps
+                    .iter()
+                    .all(|st| matches!(st.status, TaskStepStatus::Done | TaskStepStatus::Skipped));
+            let recently_done = !s.state.is_active_or_waiting()
+                && all_done
+                && s.last_updated_epoch.is_some_and(|ts| now - ts <= 300);
+            if s.state == AgentRunState::NeedsInput {
+                Some((0, s))
+            } else if s.state == AgentRunState::Running {
+                Some((1, s))
+            } else if recently_done {
+                Some((2, s))
+            } else {
+                None
+            }
+        })
+        .collect();
+    entries.sort_by_key(|(prio, _)| *prio);
+
+    if entries.is_empty() {
+        if use_ansi {
+            println!("\x1b[90m○ Idle\x1b[0m");
+        } else {
+            println!("○ Idle");
+        }
+        return;
+    }
+
+    let max_items = 6usize;
+    let shown = if entries.len() > max_items {
+        max_items - 1
+    } else {
+        entries.len()
+    };
+
+    for (prio, snap) in entries.iter().take(shown) {
+        let token = match (prio, use_ansi) {
+            (0, true) => format!("\x1b[38;5;214m[!] {}\x1b[0m", snap.project_name),
+            (0, false) => format!("[!] {}", snap.project_name),
+            (1, true) => format!("\x1b[38;5;39m[●] {}\x1b[0m", snap.project_name),
+            (1, false) => format!("[●] {}", snap.project_name),
+            (_, true) => format!("\x1b[38;5;41m[✓] {}\x1b[0m", snap.project_name),
+            (_, false) => format!("[✓] {}", snap.project_name),
+        };
+        parts.push(token);
+    }
+
+    if entries.len() > shown {
+        let extra = entries.len() - shown;
+        if use_ansi {
+            parts.push(format!("\x1b[90m+{extra}\x1b[0m"));
+        } else {
+            parts.push(format!("+{extra}"));
+        }
+    }
+
+    println!("{}", parts.join("  "));
 }
 
 fn render_snapshots(snapshots: &[AgentSnapshot], as_json: bool) {

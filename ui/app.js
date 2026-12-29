@@ -27,6 +27,7 @@ const state = {
   config: {
     density: "compact",
     tray_style: "project",
+    menu_bar_only: false,
     lang: "auto",
     opacity: 94,
     context_window_override: 0,
@@ -507,8 +508,12 @@ function updateHotkeyConflicts() {
 function syncSettingsUI() {
   applyOpacity(state.config.opacity ?? 94);
 
+  const isBarOnly = Boolean(state.config.menu_bar_only);
   document.querySelectorAll(".density-opt, .quick-density").forEach((b) => {
-    b.classList.toggle("active", b.getAttribute("data-density") === state.config.density);
+    b.classList.toggle("active", !isBarOnly && b.getAttribute("data-density") === state.config.density);
+  });
+  document.querySelectorAll(".bar-opt, .quick-bar").forEach((b) => {
+    b.classList.toggle("active", isBarOnly);
   });
   document.querySelectorAll(".tray-opt").forEach((b) => {
     b.classList.toggle("active", b.getAttribute("data-tray") === state.config.tray_style);
@@ -1147,12 +1152,24 @@ function setFilter(next) {
 
 function setDensity(next, shouldResize = false) {
   state.config.density = next;
+  state.config.menu_bar_only = false;
   syncSettingsUI();
   persistConfig();
   if (shouldResize && !state.inSettings) {
     applyAutoSize(next);
   }
   render(true);
+}
+
+function activateMenuBarOnly() {
+  if (state.inSettings) openSettings(false);
+  state.config.menu_bar_only = true;
+  state.config.tray_style = "status_icons";
+  syncSettingsUI();
+  persistConfig();
+  if (tauri?.core) {
+    tauri.core.invoke("set_hud_visible", { visible: false }).catch(() => {});
+  }
 }
 
 function cycleDensity() {
@@ -1207,7 +1224,8 @@ document.querySelectorAll(".filter-opt").forEach((b) => {
 document.querySelectorAll(".density-opt, .quick-density").forEach((b) => {
   b.addEventListener("click", () => {
     const target = b.getAttribute("data-density") || "compact";
-    if (target === "minimal" && state.config.density !== "minimal") {
+    if (target === "minimal" && (state.config.density !== "minimal" || state.config.menu_bar_only)) {
+      state.config.menu_bar_only = false;
       toggleMiniPreview();
     } else {
       state.savedBeforeMini = null;
@@ -1215,9 +1233,16 @@ document.querySelectorAll(".density-opt, .quick-density").forEach((b) => {
     }
   });
 });
+document.querySelectorAll(".bar-opt, .quick-bar").forEach((b) => {
+  b.addEventListener("click", () => activateMenuBarOnly());
+});
 document.querySelectorAll(".tray-opt").forEach((b) => {
   b.addEventListener("click", () => {
-    state.config.tray_style = b.getAttribute("data-tray") || "project";
+    const chosen = b.getAttribute("data-tray") || "project";
+    state.config.tray_style = chosen;
+    if (chosen !== "status_icons" && state.config.menu_bar_only) {
+      state.config.menu_bar_only = false;
+    }
     syncSettingsUI();
     persistConfig();
   });
@@ -1503,6 +1528,8 @@ window.addEventListener("keydown", (e) => {
     setDensity("compact", true);
   } else if (!state.inSettings && e.key.toLowerCase() === "d") {
     setDensity("detail", true);
+  } else if (!state.inSettings && e.key.toLowerCase() === "l") {
+    activateMenuBarOnly();
   }
 });
 
@@ -1517,6 +1544,13 @@ if (tauri?.event) {
     if (Array.isArray(event.payload)) {
       state.snapshots = event.payload;
       render(false);
+    }
+  });
+  tauri.event.listen("agentorbit://config-updated", (event) => {
+    if (event.payload && typeof event.payload === "object") {
+      state.config = { ...state.config, ...event.payload };
+      syncSettingsUI();
+      render(true);
     }
   });
   tauri.event.listen("agentorbit://cycle-density", cycleDensity);

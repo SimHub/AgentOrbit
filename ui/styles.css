@@ -215,6 +215,9 @@ body {
   height: 20px;
   border-radius: 5px;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .mini-seg-btn:hover {
   color: var(--text);
@@ -1106,6 +1109,10 @@ body {
   border-radius: 5px;
   cursor: pointer;
   white-space: nowrap;
+}
+.mac-seg.compact .mac-seg-btn {
+  padding: 3px 6.5px;
+  font-size: 10px;
 }
 .mac-seg-btn.active {
   background: var(--mac-blue);

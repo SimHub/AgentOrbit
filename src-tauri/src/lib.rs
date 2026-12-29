@@ -1,9 +1,11 @@
+mod tray_icons;
+
 use agentorbit_core::{
     budget_quip, default_config_path, discover_default_agents, estimate_cost,
     evaluate_daily_budget, evaluate_session_budget, load_config_from, now_epoch_secs,
     save_config_to, scan_agents_with_config, snap_to_grid, watch_paths_for, AgentRunState,
     AgentSnapshot, BudgetSeverity, DiscoveredAgents, OrbitConfig, OrbitWatcher,
-    SessionBudgetStatus,
+    SessionBudgetStatus, TaskStepStatus,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -13,23 +15,82 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
+use tray_icons::{render_status_icons, summarize_tray_badges, TrayTaskBadge};
 
 const TRAY_ID: &str = "agentorbit-tray";
+const RECENTLY_DONE_WINDOW_SECS: i64 = 300;
 const WATCHER_DEBOUNCE: Duration = Duration::from_millis(1000);
 const ACTIVE_FALLBACK_POLL: Duration = Duration::from_secs(4);
 const IDLE_FALLBACK_POLL: Duration = Duration::from_secs(15);
 
 static ACTIVE_SINCE: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+static RECENTLY_DONE: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
 static SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static LAST_TRAY_TITLE: OnceLock<Mutex<String>> = OnceLock::new();
+static LAST_TRAY_ICON_KEY: OnceLock<Mutex<String>> = OnceLock::new();
+static LAST_TRAY_TOOLTIP: OnceLock<Mutex<String>> = OnceLock::new();
+static LAST_TRAY_MENU_KEY: OnceLock<Mutex<String>> = OnceLock::new();
+static TRAY_TASK_PATHS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 fn active_since_map() -> &'static Mutex<HashMap<String, i64>> {
     ACTIVE_SINCE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn recently_done_map() -> &'static Mutex<HashMap<String, i64>> {
+    RECENTLY_DONE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn tray_task_paths_map() -> &'static Mutex<HashMap<String, String>> {
+    TRAY_TASK_PATHS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_recently_done(snap: &AgentSnapshot, now: i64) -> bool {
+    if snap.state.is_active_or_waiting() {
+        return false;
+    }
+    if let Ok(map) = recently_done_map().lock() {
+        if map
+            .get(&snap.id())
+            .is_some_and(|ts| now - *ts <= RECENTLY_DONE_WINDOW_SECS)
+        {
+            return true;
+        }
+    }
+    let all_done = !snap.task_steps.is_empty()
+        && snap
+            .task_steps
+            .iter()
+            .all(|st| matches!(st.status, TaskStepStatus::Done | TaskStepStatus::Skipped));
+    all_done
+        && snap
+            .last_updated_epoch
+            .is_some_and(|ts| now - ts <= RECENTLY_DONE_WINDOW_SECS)
+}
+
+fn resolve_is_de(config: &OrbitConfig) -> bool {
+    match config.lang.as_str() {
+        "en" => false,
+        "de" => true,
+        _ => std::env::var("LANG")
+            .map(|l| l.to_lowercase().starts_with("de"))
+            .unwrap_or(true),
+    }
+}
+
+fn format_compact_duration(secs: i64) -> String {
+    let s = secs.max(0);
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m {}s", s / 60, s % 60)
+    } else {
+        format!("{}h {}m", s / 3600, (s % 3600) / 60)
+    }
 }
 
 struct InFlightGuard;
@@ -178,17 +239,25 @@ fn snap_hud_to_grid(app: AppHandle) {
 }
 
 #[tauri::command]
-fn toggle_hud_visibility(app: AppHandle) {
+fn set_hud_visible(app: AppHandle, visible: bool) {
     if let Some(win) = app.get_webview_window("hud") {
-        if win.is_visible().unwrap_or(false) {
-            let _ = win.hide();
-        } else {
+        if visible {
             let _ = win.show();
             let _ = win.set_focus();
             let (cfg, _, items) = collect_enriched();
             update_tray_badge(&app, &cfg, &items);
             let _ = app.emit("agentorbit://snapshots", &items);
+        } else {
+            let _ = win.hide();
         }
+    }
+}
+
+#[tauri::command]
+fn toggle_hud_visibility(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("hud") {
+        let currently_visible = win.is_visible().unwrap_or(false);
+        set_hud_visible(app, !currently_visible);
     }
 }
 
@@ -478,10 +547,295 @@ fn set_tray_title_if_changed(tray: &tauri::tray::TrayIcon, title: String) {
     let _ = tray.set_title(Some(title));
 }
 
+fn set_tray_tooltip_if_changed(tray: &tauri::tray::TrayIcon, tooltip: String) {
+    let last = LAST_TRAY_TOOLTIP.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut prev) = last.lock() {
+        if *prev == tooltip {
+            return;
+        }
+        *prev = tooltip.clone();
+    }
+    let _ = tray.set_tooltip(Some(tooltip));
+}
+
+fn build_tray_tooltip(config: &OrbitConfig, items: &[EnrichedSnapshot], now: i64) -> String {
+    let is_de = resolve_is_de(config);
+    let mut lines = Vec::new();
+    lines.push("AgentOrbit".to_string());
+
+    let mut highlighted: Vec<(&AgentSnapshot, Option<TrayTaskBadge>)> = items
+        .iter()
+        .filter_map(|i| {
+            let badge = TrayTaskBadge::from_state(i.snapshot.state, is_recently_done(&i.snapshot, now));
+            badge.map(|b| (&i.snapshot, Some(b)))
+        })
+        .collect();
+    highlighted.sort_by_key(|(_, b)| *b);
+
+    if highlighted.is_empty() {
+        lines.push(
+            if is_de {
+                "Bereit - keine aktiven Tasks"
+            } else {
+                "Ready - no active tasks"
+            }
+            .to_string(),
+        );
+        return lines.join("\n");
+    }
+
+    for (snap, badge) in highlighted.iter().take(6) {
+        let tag = match (badge, is_de) {
+            (Some(TrayTaskBadge::NeedsInput), true) => "[Eingabe]",
+            (Some(TrayTaskBadge::NeedsInput), false) => "[Input]",
+            (Some(TrayTaskBadge::Running), true) => "[Aktiv]",
+            (Some(TrayTaskBadge::Running), false) => "[Active]",
+            (Some(TrayTaskBadge::RecentlyDone), true) => "[Fertig]",
+            (Some(TrayTaskBadge::RecentlyDone), false) => "[Done]",
+            _ => "[Idle]",
+        };
+        let reason = snap
+            .interaction_reason
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+            .map(|r| format!(" - {r}"))
+            .unwrap_or_default();
+        let runtime = snap
+            .active_since_epoch
+            .map(|st| format!(" ({})", format_compact_duration(now - st)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{tag} {} ({}){}{}",
+            snap.project_name, snap.agent_label, reason, runtime
+        ));
+    }
+
+    if highlighted.len() > 6 {
+        let extra = highlighted.len() - 6;
+        lines.push(if is_de {
+            format!("+{extra} weitere")
+        } else {
+            format!("+{extra} more")
+        });
+    }
+
+    lines.join("\n")
+}
+
+fn update_tray_menu_if_changed(
+    app: &AppHandle,
+    tray: &tauri::tray::TrayIcon,
+    config: &OrbitConfig,
+    items: &[EnrichedSnapshot],
+    now: i64,
+) {
+    let is_de = resolve_is_de(config);
+
+    let mut ranked: Vec<(&AgentSnapshot, u8)> = items
+        .iter()
+        .map(|i| {
+            let s = &i.snapshot;
+            let prio = if s.state == AgentRunState::NeedsInput {
+                0
+            } else if s.state == AgentRunState::Running {
+                1
+            } else if is_recently_done(s, now) {
+                2
+            } else {
+                3
+            };
+            (s, prio)
+        })
+        .collect();
+    ranked.sort_by_key(|(_, prio)| *prio);
+
+    let active_like: Vec<(&AgentSnapshot, u8)> =
+        ranked.iter().copied().filter(|(_, p)| *p < 3).take(6).collect();
+    let display_tasks: Vec<(&AgentSnapshot, u8)> = if !active_like.is_empty() {
+        active_like
+    } else {
+        ranked.into_iter().take(4).collect()
+    };
+
+    let mut entries: Vec<(String, String, Option<String>)> = Vec::new();
+    for (idx, (snap, prio)) in display_tasks.iter().enumerate() {
+        let tag = match (prio, is_de) {
+            (0, true) => "[Eingabe]",
+            (0, false) => "[Input]",
+            (1, true) => "[Aktiv]",
+            (1, false) => "[Active]",
+            (2, true) => "[Fertig]",
+            (2, false) => "[Done]",
+            (_, _) => "[Idle]",
+        };
+        let label = format!("{tag} {} - {}", snap.project_name, snap.agent_label);
+        entries.push((format!("task:{idx}"), label, snap.project_path.clone()));
+    }
+
+    let menu_key = format!(
+        "de={is_de}|bar={}|items={:?}",
+        config.menu_bar_only,
+        entries
+            .iter()
+            .map(|(id, lbl, p)| (id.as_str(), lbl.as_str(), p.as_deref()))
+            .collect::<Vec<_>>()
+    );
+    let last_menu = LAST_TRAY_MENU_KEY.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut prev) = last_menu.lock() {
+        if *prev == menu_key {
+            return;
+        }
+        *prev = menu_key;
+    }
+
+    if let Ok(mut path_map) = tray_task_paths_map().lock() {
+        path_map.clear();
+        for (id, _, path) in &entries {
+            if let Some(p) = path {
+                path_map.insert(id.clone(), p.clone());
+            }
+        }
+    }
+
+    let Ok(menu) = Menu::new(app) else {
+        return;
+    };
+
+    if entries.is_empty() {
+        let empty_lbl = if is_de {
+            "Keine aktiven Sessions"
+        } else {
+            "No active sessions"
+        };
+        if let Ok(empty_item) = MenuItem::with_id(app, "empty", empty_lbl, false, None::<&str>) {
+            let _ = menu.append(&empty_item);
+        }
+    } else {
+        for (id, label, path) in &entries {
+            if let Ok(item) = MenuItem::with_id(app, id, label, path.is_some(), None::<&str>) {
+                let _ = menu.append(&item);
+            }
+        }
+    }
+
+    if let Ok(sep) = PredefinedMenuItem::separator(app) {
+        let _ = menu.append(&sep);
+    }
+
+    let toggle_lbl = if is_de {
+        "HUD ein-/ausblenden"
+    } else {
+        "Show / Hide HUD"
+    };
+    let bar_lbl = if is_de {
+        "Nur Menüleiste (Status-Icons)"
+    } else {
+        "Menu Bar Only (Status Icons)"
+    };
+    let refresh_lbl = if is_de {
+        "Aktualisieren"
+    } else {
+        "Refresh Now"
+    };
+    let quit_lbl = if is_de {
+        "AgentOrbit beenden"
+    } else {
+        "Quit AgentOrbit"
+    };
+
+    if let Ok(toggle_item) = MenuItem::with_id(app, "toggle", toggle_lbl, true, None::<&str>) {
+        let _ = menu.append(&toggle_item);
+    }
+    if let Ok(bar_item) =
+        CheckMenuItem::with_id(app, "bar_only", bar_lbl, true, config.menu_bar_only, None::<&str>)
+    {
+        let _ = menu.append(&bar_item);
+    }
+    if let Ok(refresh_item) = MenuItem::with_id(app, "refresh", refresh_lbl, true, None::<&str>) {
+        let _ = menu.append(&refresh_item);
+    }
+    if let Ok(sep2) = PredefinedMenuItem::separator(app) {
+        let _ = menu.append(&sep2);
+    }
+    if let Ok(quit_item) = MenuItem::with_id(app, "quit", quit_lbl, true, None::<&str>) {
+        let _ = menu.append(&quit_item);
+    }
+
+    let _ = tray.set_menu(Some(menu));
+}
+
 fn update_tray_badge(app: &AppHandle, config: &OrbitConfig, items: &[EnrichedSnapshot]) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
+    let now = now_epoch_secs();
+    if let Ok(mut done_map) = recently_done_map().lock() {
+        done_map.retain(|_, ts| now - *ts <= RECENTLY_DONE_WINDOW_SECS);
+    }
+
+    let tooltip = build_tray_tooltip(config, items, now);
+    set_tray_tooltip_if_changed(&tray, tooltip);
+    update_tray_menu_if_changed(app, &tray, config, items, now);
+
+    let use_status_icons = config.menu_bar_only || config.tray_style == "status_icons";
+    if use_status_icons {
+        let badges: Vec<TrayTaskBadge> = items
+            .iter()
+            .filter_map(|i| {
+                TrayTaskBadge::from_state(i.snapshot.state, is_recently_done(&i.snapshot, now))
+            })
+            .collect();
+        let summary = summarize_tray_badges(badges);
+        let icon_key = format!("status:{:?}:{}", summary.visible, summary.overflow);
+        let last_key = LAST_TRAY_ICON_KEY.get_or_init(|| Mutex::new(String::new()));
+        let needs_icon_update = last_key
+            .lock()
+            .map(|mut prev| {
+                if *prev == icon_key {
+                    false
+                } else {
+                    *prev = icon_key;
+                    true
+                }
+            })
+            .unwrap_or(true);
+
+        if needs_icon_update {
+            let rendered = render_status_icons(&summary);
+            let _ = tray.set_icon(Some(rendered.image));
+            let _ = tray.set_icon_as_template(rendered.is_template);
+            set_tray_title_if_changed(&tray, rendered.overflow_title);
+        } else {
+            let overflow_title = if summary.overflow > 0 {
+                format!("+{}", summary.overflow)
+            } else {
+                String::new()
+            };
+            set_tray_title_if_changed(&tray, overflow_title);
+        }
+        return;
+    }
+
+    // Restore standard static app icon when switching away from colored status icons
+    let last_key = LAST_TRAY_ICON_KEY.get_or_init(|| Mutex::new(String::new()));
+    let needs_default_restore = last_key
+        .lock()
+        .map(|mut prev| {
+            if *prev == "default" {
+                false
+            } else {
+                *prev = "default".to_string();
+                true
+            }
+        })
+        .unwrap_or(false);
+    if needs_default_restore {
+        if let Some(icon) = app.default_window_icon() {
+            let _ = tray.set_icon(Some(icon.clone()));
+            let _ = tray.set_icon_as_template(false);
+        }
+    }
+
     let waiting = items
         .iter()
         .filter(|i| i.snapshot.state == AgentRunState::NeedsInput)
@@ -582,14 +936,20 @@ fn spawn_background_watcher(app: AppHandle) {
             let (config, _, current) = collect_enriched();
             last_scan_at = Instant::now();
             let now = now_epoch_secs();
-            has_active = current
-                .iter()
-                .any(|i| i.snapshot.state.is_active_or_waiting());
-
             for item in &current {
                 let s = &item.snapshot;
                 let id = s.id();
+                if s.state.is_active_or_waiting() {
+                    if let Ok(mut done_map) = recently_done_map().lock() {
+                        done_map.remove(&id);
+                    }
+                }
                 if let Some((old_state, old_started)) = prev_states.get(&id) {
+                    if *old_state == AgentRunState::Running && s.state == AgentRunState::Idle {
+                        if let Ok(mut done_map) = recently_done_map().lock() {
+                            done_map.insert(id.clone(), now);
+                        }
+                    }
                     if config.notify_on_needs_input
                         && *old_state != AgentRunState::NeedsInput
                         && s.state == AgentRunState::NeedsInput
@@ -628,6 +988,13 @@ fn spawn_background_watcher(app: AppHandle) {
                 }
                 prev_states.insert(id, (s.state, s.active_since_epoch));
             }
+
+            if let Ok(mut done_map) = recently_done_map().lock() {
+                done_map.retain(|_, ts| now - *ts <= RECENTLY_DONE_WINDOW_SECS);
+            }
+            has_active = current
+                .iter()
+                .any(|i| i.snapshot.state.is_active_or_waiting() || is_recently_done(&i.snapshot, now));
 
             if config.budget_alarm_mode != "off" {
                 let raw_snaps: Vec<AgentSnapshot> =
@@ -704,24 +1071,89 @@ pub fn run() {
                 .build(),
         )
         .setup(move |app| {
-            let toggle_item =
-                MenuItem::with_id(app, "toggle", "Show / Hide HUD", true, None::<&str>)?;
-            let refresh_item = MenuItem::with_id(app, "refresh", "Refresh Now", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Quit AgentOrbit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&toggle_item, &refresh_item, &quit_item])?;
+            let cfg = load_config_from(&default_config_path());
+            let is_de = resolve_is_de(&cfg);
+            let toggle_item = MenuItem::with_id(
+                app,
+                "toggle",
+                if is_de {
+                    "HUD ein-/ausblenden"
+                } else {
+                    "Show / Hide HUD"
+                },
+                true,
+                None::<&str>,
+            )?;
+            let bar_item = CheckMenuItem::with_id(
+                app,
+                "bar_only",
+                if is_de {
+                    "Nur Menüleiste (Status-Icons)"
+                } else {
+                    "Menu Bar Only (Status Icons)"
+                },
+                true,
+                cfg.menu_bar_only,
+                None::<&str>,
+            )?;
+            let refresh_item = MenuItem::with_id(
+                app,
+                "refresh",
+                if is_de { "Aktualisieren" } else { "Refresh Now" },
+                true,
+                None::<&str>,
+            )?;
+            let quit_item = MenuItem::with_id(
+                app,
+                "quit",
+                if is_de {
+                    "AgentOrbit beenden"
+                } else {
+                    "Quit AgentOrbit"
+                },
+                true,
+                None::<&str>,
+            )?;
+            let menu = Menu::with_items(app, &[&toggle_item, &bar_item, &refresh_item, &quit_item])?;
 
             let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
                 .menu(&menu)
+                .show_menu_on_left_click(false)
                 .tooltip("AgentOrbit")
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "toggle" => toggle_hud_visibility(app.clone()),
-                    "refresh" => {
-                        let (cfg, _, items) = collect_enriched();
-                        update_tray_badge(app, &cfg, &items);
-                        let _ = app.emit("agentorbit://snapshots", &items);
+                .on_menu_event(|app, event| {
+                    let id = event.id.as_ref();
+                    if id.starts_with("task:") {
+                        let target_path = tray_task_paths_map()
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(id).cloned());
+                        if let Some(path) = target_path {
+                            let _ = open_project(path, None);
+                        }
+                        return;
                     }
-                    "quit" => app.exit(0),
-                    _ => {}
+                    match id {
+                        "toggle" => toggle_hud_visibility(app.clone()),
+                        "bar_only" => {
+                            let mut next_cfg = load_config_from(&default_config_path());
+                            next_cfg.menu_bar_only = !next_cfg.menu_bar_only;
+                            if next_cfg.menu_bar_only {
+                                next_cfg.tray_style = "status_icons".to_string();
+                            }
+                            let _ = save_config_to(&default_config_path(), &next_cfg);
+                            set_hud_visible(app.clone(), !next_cfg.menu_bar_only);
+                            let (_, _, items) = collect_enriched();
+                            update_tray_badge(app, &next_cfg, &items);
+                            let _ = app.emit("agentorbit://config-updated", &next_cfg);
+                        }
+                        "refresh" => {
+                            let (cfg, _, items) = collect_enriched();
+                            update_tray_badge(app, &cfg, &items);
+                            let _ = app.emit("agentorbit://snapshots", &items);
+                        }
+                        "quit" => app.exit(0),
+                        _ => {}
+                    }
                 })
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
@@ -734,13 +1166,22 @@ pub fn run() {
                     }
                 });
 
-            if let Some(icon) = app.default_window_icon() {
+            if cfg.menu_bar_only || cfg.tray_style == "status_icons" {
+                let initial_idle = render_status_icons(&summarize_tray_badges(Vec::new()));
+                tray_builder = tray_builder
+                    .icon(initial_idle.image)
+                    .icon_as_template(initial_idle.is_template);
+            } else if let Some(icon) = app.default_window_icon() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
             tray_builder.build(app)?;
 
-            let cfg = load_config_from(&default_config_path());
             sync_shortcuts(app.handle(), &cfg);
+            if !cfg.menu_bar_only {
+                if let Some(win) = app.get_webview_window("hud") {
+                    let _ = win.show();
+                }
+            }
 
             spawn_background_watcher(app.handle().clone());
             Ok(())
@@ -753,10 +1194,18 @@ pub fn run() {
             scan_sessions,
             resize_hud,
             snap_hud_to_grid,
+            set_hud_visible,
             toggle_hud_visibility,
             open_project,
             open_external_url
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running AgentOrbit");
+        .build(tauri::generate_context!())
+        .expect("error while building AgentOrbit")
+        .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                set_hud_visible(app.clone(), true);
+            }
+            let _ = (app, event);
+        });
 }

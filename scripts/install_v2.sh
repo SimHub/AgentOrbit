@@ -29,15 +29,18 @@ echo "Installed to: $INSTALL_DIR"
 echo "  - $INSTALL_DIR/agentorbit-app  (Desktop HUD + System Tray)"
 echo "  - $INSTALL_DIR/agentorbit      (CLI & Glass-HUD TUI: agentorbit tui)"
 
-# On macOS, create a lightweight local Spotlight/Launchpad launcher in ~/Applications
-# (zero Apple signing or quarantine because it is created locally).
+# On macOS, create a lightweight local Spotlight/Launchpad launcher in /Applications
+# (fallback to ~/Applications if /Applications is not writable) to avoid duplicates.
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  APP_DIR="$HOME/Applications/AgentOrbit.app"
+  if [[ -w "/Applications" ]]; then
+    APP_DIR="/Applications/AgentOrbit.app"
+    rm -rf "$HOME/Applications/AgentOrbit.app"
+  else
+    APP_DIR="$HOME/Applications/AgentOrbit.app"
+  fi
   mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-  cat > "$APP_DIR/Contents/MacOS/AgentOrbit" <<EOF
-#!/usr/bin/env bash
-exec "$INSTALL_DIR/agentorbit-app" "\$@"
-EOF
+  rm -f "$APP_DIR/Contents/MacOS/AgentOrbit"
+  cp target/release/agentorbit-app "$APP_DIR/Contents/MacOS/AgentOrbit"
   chmod +x "$APP_DIR/Contents/MacOS/AgentOrbit"
   if [[ -f "src-tauri/icons/icon.icns" ]]; then
     cp "src-tauri/icons/icon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
@@ -52,8 +55,8 @@ EOF
   <key>CFBundleName</key><string>AgentOrbit</string>
   <key>CFBundleDisplayName</key><string>AgentOrbit</string>
   <key>CFBundleIdentifier</key><string>dev.agentorbit.AgentOrbit</string>
-  <key>CFBundleVersion</key><string>2.1.0</string>
-  <key>CFBundleShortVersionString</key><string>2.1.0</string>
+  <key>CFBundleVersion</key><string>2.3.0</string>
+  <key>CFBundleShortVersionString</key><string>2.3.0</string>
   <key>CFBundleExecutable</key><string>AgentOrbit</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -85,6 +88,11 @@ EOF
 fi
 
 if [[ "$OPEN_AFTER" == "true" ]]; then
-  nohup "$INSTALL_DIR/agentorbit-app" >/dev/null 2>&1 &
-  echo "AgentOrbit v2 launched in background."
+  if [[ "$(uname -s)" == "Darwin" && -d "${APP_DIR:-}" ]]; then
+    open "$APP_DIR"
+    echo "AgentOrbit v2 launched via $APP_DIR."
+  else
+    nohup "$INSTALL_DIR/agentorbit-app" >/dev/null 2>&1 &
+    echo "AgentOrbit v2 launched in background."
+  fi
 fi
